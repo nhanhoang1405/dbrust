@@ -87,7 +87,7 @@ Use Alt+arrows if your terminal intercepts Ctrl+arrows. F5 is available when the
 ### Mouse
 
 - Click a panel to focus it, a text field or SQL text to position its cursor, or a result cell to select it. Enter opens the full value viewer, where arrows, PageUp/PageDown, and the wheel scroll. Enter, Esc, or a click closes the viewer.
-- Click a table or Redis key to open its preview. Click the schema tabs to switch table views. Click Run, Connections, Refresh, Help, or a connection method to activate it.
+- Click a table or Redis key to open its preview. Click the schema tabs to switch table views. The bottom-right footer shows the keyboard shortcuts inside the Run, Connections, Refresh, and Help buttons.
 - Scroll the panel under the pointer using the vertical wheel or horizontal wheel/trackpad events.
 - Shift+wheel scrolls horizontally; Ctrl/Alt+wheel scrolls faster.
 - Click or drag either result scrollbar to jump through rows or columns.
@@ -100,13 +100,13 @@ PostgreSQL, MySQL, and SQLite use native SQLx connections. A persistent connecti
 
 The grid retains up to 10,000 rows from the last **nonempty** result set. It drains the entire query stream so submitted statements complete, including statements after the display cap. Use SQL `LIMIT` to reduce server work and transfer volume. Multiple result sets are not individually selectable. Empty standalone `SELECT` queries retain their column headers.
 
-Columns have a fixed display width with horizontal scrolling. The selected cell appears in the footer; Enter opens a scrollable full-value viewer. Common scalar, date/time, decimal, JSON, UUID, and binary values are displayed where supported by each driver. Other types show an explicit unsupported-type marker. Query cancellation, autocomplete, syntax highlighting, export, and saved query history are not implemented yet.
+Columns have a fixed display width with horizontal scrolling. The selected cell appears on the result panel's bottom border. Enter opens a scrollable full-value viewer. Common scalar, date/time, decimal, JSON, UUID, and binary values are displayed where supported by each driver. Other types show an explicit unsupported-type marker. Query cancellation, autocomplete, syntax highlighting, export, and saved query history are not implemented yet.
 
 ## Copy and paste
 
 Ctrl+C copies the selected result cell, full opened value, selected key/table name, or editor/field selection. In a text field without a selection, it copies the whole field. Ctrl+A selects all text; dragging across SQL/command text selects part of it. Ctrl+V pastes into the active editor, connection field, filter, or value-search field. Multiline query text is preserved; single-line fields remove pasted line breaks. Paste replaces a selection and can be undone with Ctrl+Z (Ctrl+Y redoes it).
 
-Desktop clipboard integration supports X11, Wayland, Windows, and macOS through arboard. If no desktop clipboard is available, copied text stays in an internal clipboard so Ctrl+C/Ctrl+V still work within dbrust. Set `DBRUST_CLIPBOARD=internal` to force that mode. Terminal-managed paste (often Ctrl+Shift+V) remains available in remote/headless sessions. Ctrl+Q quits; Ctrl+C copies.
+Ctrl+C sends text to the terminal's system clipboard using OSC 52 and keeps a copy inside dbrust. The terminal must allow OSC 52 clipboard writes. Ctrl+V uses the desktop clipboard when available and falls back to the internal copy. Set `DBRUST_CLIPBOARD=internal` to use only the internal clipboard. Terminal-managed paste (often Ctrl+Shift+V) also works in remote sessions. Ctrl+Q quits.
 
 The same shortcuts work in PostgreSQL, MySQL, and SQLite: copy a result cell or table name, then Shift+Tab/Tab to the SQL editor and Ctrl+V. Query selections and multiline SQL can also be copied and pasted. The SQL terminal smoke test copies a query from a result cell, pastes it into the editor, and executes it.
 

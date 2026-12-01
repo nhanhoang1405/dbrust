@@ -1,4 +1,6 @@
 use anyhow::{Result, bail};
+use crossterm::{clipboard::CopyToClipboard, execute};
+use std::io;
 
 #[derive(Default)]
 pub struct TextClipboard {
@@ -6,24 +8,34 @@ pub struct TextClipboard {
     internal: Option<String>,
 }
 impl TextClipboard {
+    fn terminal_enabled() -> bool {
+        !cfg!(test) && std::env::var("DBRUST_CLIPBOARD").as_deref() != Ok("internal")
+    }
+
     fn connect(&mut self) {
-        if self.system.is_none()
-            && !cfg!(test)
-            && std::env::var("DBRUST_CLIPBOARD").as_deref() != Ok("internal")
-        {
+        if self.system.is_none() && Self::terminal_enabled() {
             self.system = arboard::Clipboard::new().ok();
         }
     }
-    /// Keep the provider alive: on Linux the application owns copied content.
-    pub fn copy(&mut self, text: String) -> bool {
+
+    pub fn copy(&mut self, text: String) {
+        if Self::terminal_enabled() {
+            let _ = execute!(io::stdout(), CopyToClipboard::to_clipboard_from(&text));
+        }
         self.connect();
-        self.internal = Some(text.clone());
-        self.system
-            .as_mut()
-            .is_some_and(|clipboard| clipboard.set_text(text).is_ok())
+        // Keep native Ctrl+V working when a desktop clipboard is available.
+        if let Some(system) = &mut self.system
+            && system.set_text(text.clone()).is_err()
+        {
+            self.system = None;
+        }
+        self.internal = Some(text);
     }
+
     pub fn paste(&mut self) -> Result<String> {
-        self.connect();
+        if self.internal.is_none() {
+            self.connect();
+        }
         if let Some(system) = &mut self.system
             && let Ok(text) = system.get_text()
         {
@@ -44,7 +56,7 @@ mod tests {
     fn headless_clipboard_preserves_multiline_unicode_and_empty_text() {
         let mut c = TextClipboard::default();
         assert!(c.paste().is_err());
-        assert!(!c.copy("hello 🌍\nline two".into()));
+        c.copy("hello 🌍\nline two".into());
         assert_eq!(c.paste().unwrap(), "hello 🌍\nline two");
         c.copy(String::new());
         assert_eq!(c.paste().unwrap(), "");

@@ -15,7 +15,6 @@ use tokio::sync::{Mutex, mpsc};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 const ACCENT: Color = Color::Rgb(96, 215, 174);
-const BG: Color = Color::Rgb(18, 23, 32);
 const MUTED: Color = Color::Rgb(140, 155, 175);
 const CELL_WIDTH: usize = 25;
 type Db = Arc<Mutex<Database>>;
@@ -46,7 +45,7 @@ struct ConnectionForm {
 fn input(value: &str, secret: bool) -> TextArea<'static> {
     let mut area = TextArea::from([value.to_string()]);
     area.set_cursor_line_style(Style::default());
-    area.set_style(Style::default().fg(Color::White).bg(BG));
+    area.set_style(Style::default());
     if secret {
         area.set_mask_char('•');
     }
@@ -259,7 +258,6 @@ impl App {
                         self.redis_document = None;
                         self.redis_key_info.clear();
                         self.detail = None;
-                        let summary = db.browser_summary();
                         self.db = Some(Arc::new(Mutex::new(db)));
                         self.tables = tables;
                         self.selected_table = 0;
@@ -275,14 +273,8 @@ impl App {
                         self.connecting = false;
                         self.form = ConnectionForm::new(true); // Discard in-memory password input.
                         self.status = match self.history.remember(saved) {
-                            Ok(()) => {
-                                if self.redis {
-                                    format!("Connected. {summary}")
-                                } else {
-                                    "Connected. Enter previews a table; F6 changes view; F5 executes SQL.".into()
-                                }
-                            }
-                            Err(e) => format!("Connected; could not save history: {e}"),
+                            Ok(()) => String::new(),
+                            Err(e) => format!("Could not save connection history: {e}"),
                         };
                     }
                     Err(e) => self.status = format!("Connection failed: {e}"),
@@ -673,18 +665,7 @@ impl App {
         }
         if key.modifiers.contains(M::CONTROL) && matches!(key.code, KeyCode::Char('c' | 'C')) {
             match self.copy_text() {
-                Some(text) => {
-                    let chars = text.chars().count();
-                    let system = self.clipboard.copy(text);
-                    self.status = format!(
-                        "Copied {chars} characters to {} clipboard.",
-                        if system {
-                            "system"
-                        } else {
-                            "internal (headless)"
-                        }
-                    );
-                }
+                Some(text) => self.clipboard.copy(text),
                 None => self.status = "Select a cell, key, or text field to copy.".into(),
             }
             return;
@@ -809,7 +790,12 @@ impl App {
                     })
                     % 3;
             }
-            KeyCode::Esc => self.focus = 0,
+            KeyCode::Esc => {
+                self.focus = 0;
+                if !self.busy {
+                    self.status.clear();
+                }
+            }
             KeyCode::Up | KeyCode::Down | KeyCode::Left | KeyCode::Right
                 if key.modifiers.intersects(M::SHIFT | M::CONTROL | M::ALT) =>
             {
@@ -891,6 +877,7 @@ impl App {
             KeyCode::Esc => {
                 if self.db.is_some() {
                     self.connecting = false;
+                    self.status.clear();
                 } else if f.mode == Mode::Password {
                     f.set_mode(Mode::History);
                 }
@@ -1119,6 +1106,12 @@ impl App {
             return;
         }
         if self.connecting {
+            if mouse.kind == MouseEventKind::Down(MouseButton::Left)
+                && self.buttons[3].contains(point)
+            {
+                self.help = true;
+                return;
+            }
             if self.busy {
                 return;
             }
@@ -1171,16 +1164,7 @@ impl App {
         }
         if mouse.kind == MouseEventKind::Down(MouseButton::Left) {
             if let Some(i) = self.buttons.iter().position(|r| r.contains(point)) {
-                match i {
-                    0 => self.run_query(),
-                    1 => {
-                        if !self.busy {
-                            self.connecting = true;
-                        }
-                    }
-                    2 => self.refresh(),
-                    _ => self.help = true,
-                }
+                self.key(KeyEvent::new(KeyCode::F([5, 2, 3, 1][i]), M::NONE));
                 return;
             }
             if let Some(i) = self.panes.iter().position(|r| r.contains(point)) {
@@ -1226,10 +1210,7 @@ impl App {
     }
     pub fn draw(&mut self, frame: &mut Frame) {
         let area = frame.area();
-        frame.render_widget(
-            Block::default().style(Style::default().bg(BG).fg(Color::White)),
-            area,
-        );
+        self.buttons = [Rect::default(); 4];
         if area.width < 55 || area.height < 26 {
             frame.render_widget(
                 Paragraph::new("Please resize to at least 55 × 26. Ctrl+Q quits.")
@@ -1238,66 +1219,31 @@ impl App {
             );
             return;
         }
-        let regions = Layout::vertical([
-            Constraint::Length(3),
+        let has_status = self.busy || !self.status.is_empty();
+        let [main, status, footer] = Layout::vertical([
             Constraint::Min(1),
-            Constraint::Length(2),
-            Constraint::Length(2),
+            Constraint::Length(if has_status { 2 } else { 0 }),
+            Constraint::Length(3),
         ])
-        .split(area);
+        .areas(area);
         if self.connecting {
-            self.draw_form(frame, regions[1]);
+            self.draw_form(frame, main);
         } else {
-            self.draw_workspace(frame, regions[1]);
+            self.draw_workspace(frame, main);
         }
-        let top = Layout::horizontal([
-            Constraint::Min(0),
-            Constraint::Length(10),
-            Constraint::Length(16),
-            Constraint::Length(14),
-            Constraint::Length(11),
-        ])
-        .split(regions[0]);
-        frame.render_widget(
-            Paragraph::new(if self.redis {
-                " dbrust / Redis browser"
-            } else {
-                " dbrust / SQL workbench"
-            })
-            .style(Style::default().fg(ACCENT).bold()),
-            top[0],
-        );
-        self.buttons = [top[1], top[2], top[3], top[4]];
-        for (i, label) in ["F5 Run", "F2 Connections", "F3 Refresh", "F1 Help"]
-            .iter()
-            .enumerate()
-        {
+        if has_status {
             frame.render_widget(
-                Paragraph::new(*label)
-                    .alignment(Alignment::Center)
-                    .block(panel("", false)),
-                self.buttons[i],
+                Paragraph::new(format!(
+                    " {}{}",
+                    if self.busy { "◌ " } else { "" },
+                    self.status
+                ))
+                .style(Style::default().fg(if self.busy { ACCENT } else { MUTED }))
+                .wrap(Wrap { trim: false }),
+                status,
             );
         }
-        frame.render_widget(
-            Paragraph::new(format!(
-                " {}{}",
-                if self.busy { "◌ " } else { "" },
-                self.status
-            ))
-            .style(Style::default().fg(if self.busy { ACCENT } else { MUTED }))
-            .wrap(Wrap { trim: false }),
-            regions[2],
-        );
-        let bottom = if self.connecting {
-            " Tab / ↑↓ fields   F2 method   Enter next / connect   Ctrl+Q quit".into()
-        } else {
-            self.result.rows.get(self.row).and_then(|r|r.get(self.col)).map(|v|format!(" Cell [{}, {}]: {}",self.row+1,self.col+1,v.replace('\n'," ↵ "))).unwrap_or_else(||" Tab focus · Enter select · F5 run · Shift+arrows scroll · Ctrl/Alt+arrows fast · Ctrl+Q quit".into())
-        };
-        frame.render_widget(
-            Paragraph::new(bottom).style(Style::default().fg(MUTED)),
-            regions[3],
-        );
+        self.draw_footer(frame, footer);
         if let Some(value) = &self.detail {
             let popup = centered(area, 90, area.height.saturating_sub(4));
             let width = popup.width.saturating_sub(2).max(1) as usize;
@@ -1316,8 +1262,7 @@ impl App {
                     .block(panel(
                         " Full value · ↑↓ / wheel scroll · Enter/Esc close ",
                         true,
-                    ))
-                    .style(Style::default().bg(BG)),
+                    )),
                 popup,
             );
         }
@@ -1336,9 +1281,56 @@ impl App {
         if self.help {
             let popup = centered(area, 80, 25);
             frame.render_widget(Clear, popup);
-            frame.render_widget(Paragraph::new("Navigate with Tab / Shift+Tab; the mint border shows focus.\n\nConnections: F2 changes method. Use URL, manual fields, or history.\nDrivers: postgres, mysql, sqlite, redis, rediss, valkey, keydb.\nPasswords are masked, never saved; history asks for them again.\n\nTables/keys: ↑↓ selects; Enter previews. F6 cycles schema views.\n1–5 outside editor or Alt+1–5 switches table views. Redis: F4 filters; F6 tree; F7 sort; F8 order; F9 find values.\nEditor: arrow keys edit; Enter adds a line; paste and undo supported.\nExecute: F5, Ctrl+Enter, or click Run. Tab stays in the three panels.\nResults: arrows select cells; Enter opens full value / DDL. Tab edits SQL.\nShift+arrows scroll 1 unit; Ctrl/Alt+arrows scroll 10 units.\nPageUp/PageDown scroll results by a page. Home/End jump.\nMouse: click a table to preview; click panels, fields, cells, or buttons.\nWheel scrolls vertically; Shift+wheel or horizontal wheel scrolls sideways.\nClick or drag result scrollbars to jump.\n\nF3 refreshes tables. F2 switches connections; Esc returns.\nCtrl+C copies selected cells/keys/text; Ctrl+V pastes into active fields.\nCtrl+Q quits. Queries execute as written, including writes.\nDisplay keeps 10,000 rows from the last nonempty result set.\nUse SQL LIMIT for large queries; all submitted statements still execute.\n\nF1 / Esc / Enter / click closes help.").wrap(Wrap{trim:false}).block(panel(" Help ",true)).style(Style::default().bg(BG)),popup);
+            frame.render_widget(Paragraph::new("Navigate with Tab / Shift+Tab; the mint border shows focus.\n\nConnections: F2 changes method. Use URL, manual fields, or history.\nDrivers: postgres, mysql, sqlite, redis, rediss, valkey, keydb.\nPasswords are masked, never saved; history asks for them again.\n\nTables/keys: ↑↓ selects; Enter previews. F6 cycles schema views.\n1–5 outside editor or Alt+1–5 switches table views. Redis: F4 filters; F6 tree; F7 sort; F8 order; F9 find values.\nEditor: arrow keys edit; Enter adds a line; paste and undo supported.\nExecute: F5, Ctrl+Enter, or click Run. Tab stays in the three panels.\nResults: arrows select cells; Enter opens full value / DDL. Tab edits SQL.\nShift+arrows scroll 1 unit; Ctrl/Alt+arrows scroll 10 units.\nPageUp/PageDown scroll results by a page. Home/End jump.\nMouse: click a table to preview; click panels, fields, cells, or buttons.\nWheel scrolls vertically; Shift+wheel or horizontal wheel scrolls sideways.\nClick or drag result scrollbars to jump.\n\nF3 refreshes tables. F2 switches connections; Esc returns.\nCtrl+C copies selected cells/keys/text; Ctrl+V pastes into active fields.\nCtrl+Q quits. Queries execute as written, including writes.\nDisplay keeps 10,000 rows from the last nonempty result set.\nUse SQL LIMIT for large queries; all submitted statements still execute.\n\nF1 / Esc / Enter / click closes help.").wrap(Wrap{trim:false}).block(panel(" Help ",true)),popup);
         }
     }
+
+    fn draw_footer(&mut self, frame: &mut Frame, area: Rect) {
+        let labels = ["F5 Run", "F2 Connections", "F3 Refresh", "F1 Help"];
+        let widths = std::array::from_fn::<_, 4, _>(|i| {
+            if self.connecting && i < 3 {
+                Constraint::Length(0)
+            } else {
+                let padding = if area.width >= 70 { 4 } else { 2 };
+                Constraint::Length(labels[i].len() as u16 + padding)
+            }
+        });
+        let [shortcuts, run, connections, refresh, help] = Layout::horizontal([
+            Constraint::Fill(1),
+            widths[0],
+            widths[1],
+            widths[2],
+            widths[3],
+        ])
+        .areas(area);
+        self.buttons = [run, connections, refresh, help];
+        for (label, button) in labels.into_iter().zip(self.buttons) {
+            if button.width > 0 {
+                frame.render_widget(
+                    Paragraph::new(label).centered().block(panel("", false)),
+                    button,
+                );
+            }
+        }
+
+        let help_lines = if self.connecting {
+            ["Tab / ↑↓ fields · F2 method", "Enter connect · Ctrl+Q quit"]
+        } else if shortcuts.width >= 48 {
+            [
+                "Ctrl+Enter run · Tab focus · Ctrl+Q quit",
+                "Ctrl+C copy · Ctrl+V paste · Shift+arrows scroll",
+            ]
+        } else if shortcuts.width >= 26 {
+            ["Ctrl+Enter run · Ctrl+Q", "Ctrl+C copy · Ctrl+V paste"]
+        } else {
+            ["Ctrl+Enter", "Ctrl+Q"]
+        };
+        frame.render_widget(
+            Paragraph::new(help_lines.map(Line::from).to_vec()).style(Style::default().fg(MUTED)),
+            shortcuts,
+        );
+    }
+
     fn draw_form(&mut self, frame: &mut Frame, area: Rect) {
         let outer = centered(area, 88, 27);
         frame.render_widget(panel(" Connect to a database ", true), outer);
@@ -1675,8 +1667,7 @@ impl App {
             panel(
                 " Redis filters · Tab fields · ←→ choices · Enter apply · Esc cancel ",
                 true,
-            )
-            .style(Style::default().bg(BG)),
+            ),
             popup,
         );
         let inner = popup.inner(Margin::new(2, 1));
@@ -1823,15 +1814,12 @@ Blank TTL bounds mean no limit. No expiry = persistent keys.",
             Constraint::Min(25),
         ])
         .split(area);
-        let right = if self.redis {
-            let r = Layout::vertical([Constraint::Min(5), Constraint::Length(6)]).split(cols[1]);
-            vec![r[1], r[0]]
+        let [editor, response] = if self.redis {
+            Layout::vertical([Constraint::Length(6), Constraint::Min(5)]).areas(cols[1])
         } else {
-            Layout::vertical([Constraint::Percentage(35), Constraint::Min(5)])
-                .split(cols[1])
-                .to_vec()
+            Layout::vertical([Constraint::Percentage(35), Constraint::Min(5)]).areas(cols[1])
         };
-        self.panes = [cols[0], right[0], right[1]];
+        self.panes = [cols[0], editor, response];
         let items: Vec<ListItem> = if self.redis {
             self.browser_entries()
                 .iter()
@@ -1843,7 +1831,7 @@ Blank TTL bounds mean no limit. No expiry = persistent keys.",
                             "hash" => Color::LightMagenta,
                             "list" => Color::LightYellow,
                             "set" | "zset" => Color::LightGreen,
-                            _ => Color::White,
+                            _ => Color::Reset,
                         }),
                     };
                     ListItem::new(drop_columns(&entry.label(), self.table_x)).style(style)
@@ -1914,27 +1902,33 @@ F4 edits filters."
         } else {
             Style::default()
         });
-        frame.render_widget(&self.editor, right[0]);
-        frame.render_widget(
-            panel(
-                &format!(
-                    " {} · {} ",
-                    if self.redis {
-                        "Key / command results"
-                    } else {
-                        self.view.label()
-                    },
-                    if self.active_object.is_empty() {
-                        &self.label
-                    } else {
-                        &self.active_object
-                    }
-                ),
-                self.focus == 2,
+        frame.render_widget(&self.editor, editor);
+        let mut result_panel = panel(
+            &format!(
+                " {} · {} ",
+                if self.redis {
+                    "Key / command results"
+                } else {
+                    self.view.label()
+                },
+                if self.active_object.is_empty() {
+                    &self.label
+                } else {
+                    &self.active_object
+                }
             ),
-            right[1],
+            self.focus == 2,
         );
-        let mut inner = right[1].inner(Margin::new(1, 1));
+        if let Some(value) = self.result.rows.get(self.row).and_then(|r| r.get(self.col)) {
+            result_panel = result_panel.title_bottom(format!(
+                " Cell [{}, {}]: {} ",
+                self.row + 1,
+                self.col + 1,
+                value.replace('\n', " ↵ ")
+            ));
+        }
+        frame.render_widget(result_panel, response);
+        let mut inner = response.inner(Margin::new(1, 1));
         self.view_tabs.clear();
         if !self.redis {
             self.view_tabs = Layout::horizontal([Constraint::Ratio(1, 5); 5])
@@ -2019,7 +2013,7 @@ F4 edits filters."
                                     if ri == self.row && ci == self.col {
                                         selected()
                                     } else if ri == self.row {
-                                        Style::default().bg(Color::Rgb(32, 45, 58))
+                                        Style::default().bold()
                                     } else {
                                         Style::default()
                                     },
@@ -2098,7 +2092,7 @@ fn panel(title: &str, active: bool) -> Block<'static> {
         }))
 }
 fn selected() -> Style {
-    Style::default().bg(ACCENT).fg(BG)
+    Style::default().bg(ACCENT).fg(Color::Rgb(18, 23, 32))
 }
 fn centered(area: Rect, width: u16, height: u16) -> Rect {
     let w = area.width.min(width);
@@ -2208,28 +2202,44 @@ mod tests {
         assert_eq!(a.focus, 2);
     }
     #[test]
-    fn toolbar_labels_have_balanced_padding() {
+    fn workbench_footer_and_panel_edges_follow_status() {
         for width in [55, 80, 100, 120] {
             let mut terminal =
                 Terminal::new(ratatui::backend::TestBackend::new(width, 40)).unwrap();
             let mut a = app();
+            a.connecting = false;
+            a.status.clear();
             terminal.draw(|f| a.draw(f)).unwrap();
             let buffer = terminal.backend().buffer();
-            for (button, label) in
-                a.buttons
-                    .iter()
-                    .zip(["F5 Run", "F2 Connections", "F3 Refresh", "F1 Help"])
-            {
+            assert_eq!(a.panes[0].y, 0);
+            assert_eq!(a.panes[1].y, 0);
+            assert_eq!(a.panes[0].bottom(), a.buttons[0].y);
+            assert_eq!(a.panes[2].bottom(), a.buttons[0].y);
+            assert_eq!(a.buttons[3].right(), width);
+            assert_eq!(a.buttons[3].bottom(), 40);
+            let footer = a.buttons[0].y;
+            let hint_rows: Vec<_> = (footer..40)
+                .filter(|&y| (0..a.buttons[0].x).any(|x| buffer[(x, y)].symbol() != " "))
+                .collect();
+            assert_eq!(hint_rows, [footer, footer + 1]);
+            let captions = ["F5 Run", "F2 Connections", "F3 Refresh", "F1 Help"];
+            for (button, caption) in a.buttons.iter().zip(captions) {
                 let text: String = (button.x + 1..button.right() - 1)
                     .map(|x| buffer[(x, button.y + 1)].symbol())
                     .collect();
-                assert_eq!(text.trim(), label, "toolbar at width {width}");
-                assert_eq!(
-                    text.len() - text.trim_start().len(),
-                    text.len() - text.trim_end().len(),
-                    "unbalanced padding for {label} at width {width}: {text:?}"
-                );
+                assert_eq!(text.trim(), caption, "footer at width {width}");
+                assert_eq!(text.trim_start().len(), text.trim_end().len());
             }
+            a.status = "Working status".into();
+            terminal.draw(|f| a.draw(f)).unwrap();
+            assert_eq!(a.panes[0].bottom(), a.buttons[0].y - 2);
+            assert_eq!(a.panes[2].bottom(), a.buttons[0].y - 2);
+
+            a.key(KeyEvent::new(KeyCode::Esc, M::NONE));
+            a.redis = true;
+            terminal.draw(|f| a.draw(f)).unwrap();
+            assert_eq!(a.panes[0].bottom(), a.buttons[0].y);
+            assert_eq!(a.panes[2].bottom(), a.buttons[0].y);
         }
     }
     #[test]
@@ -2240,6 +2250,7 @@ mod tests {
             for mode in [Mode::Url, Mode::Manual, Mode::History, Mode::Password] {
                 a.form.set_mode(mode);
                 terminal.draw(|f| a.draw(f)).unwrap();
+                assert_eq!(terminal.backend().buffer()[(0, 0)].bg, Color::Reset);
             }
             a.connecting = false;
             terminal.draw(|f| a.draw(f)).unwrap();
@@ -2285,6 +2296,7 @@ mod tests {
         a.key(KeyEvent::new(KeyCode::Enter, M::NONE));
         wait_for_work(&mut a).await;
         assert!(!a.connecting, "{}", a.status);
+        assert!(a.status.is_empty(), "{}", a.status);
         a.editor = input(
             "CREATE TABLE demo (id INTEGER); INSERT INTO demo VALUES (123); SELECT * FROM demo;",
             false,
@@ -2539,7 +2551,9 @@ mod tests {
             rows: vec![vec!["hello 🌍\nline2".into()]],
             ..Default::default()
         };
+        a.status = "Query completed.".into();
         a.key(KeyEvent::new(KeyCode::Char('c'), M::CONTROL));
+        assert_eq!(a.status, "Query completed.");
         a.focus = 1;
         a.editor = input("", false);
         a.key(KeyEvent::new(KeyCode::Char('v'), M::CONTROL));

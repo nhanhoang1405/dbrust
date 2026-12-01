@@ -77,7 +77,6 @@ with tempfile.TemporaryDirectory(prefix="dbrust-smoke-") as config:
         os.write(master, b"\r")
         wait_for("Full value")
         os.write(master, b"\x03")  # Ctrl+C copies full document
-        wait_for("Copied")
         os.write(master, b"\x1b")
         time.sleep(0.1)
         os.write(master, b"\t\t\x01\x16")  # Editor, select all, Ctrl+V
