@@ -177,6 +177,10 @@ DBRUST_TEST_REDIS_URL='redis://:password@localhost:6379/0' \
 
 SQLite, PostgreSQL 18, Redis 8, Valkey 8, MySQL 8.4, and MariaDB 11 have been exercised against real database engines. KeyDB uses the same standalone RESP path but has not been live-tested separately.
 
+GitHub Actions runs these checks, both terminal smoke tests, and the server tests against PostgreSQL, MySQL, MariaDB, and Redis on every pull request.
+
+Planned work is listed in [docs/roadmap.md](docs/roadmap.md).
+
 ## Code layout
 
 - `src/main.rs`: terminal lifecycle and event loop.
