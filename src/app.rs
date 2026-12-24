@@ -1,6 +1,6 @@
 use crate::{
     connection::{History, SavedConnection, manual_url},
-    db::{Database, QueryResult, TableName},
+    db::{Cell, ColumnInfo, Database, QueryResult, TableName},
     redis_browser::{self, BrowserEntry, BrowserSnapshot, KeyFilter, KeySort},
     schema::TableView,
 };
@@ -598,7 +598,7 @@ impl App {
             .rows
             .get(self.row)
             .and_then(|row| row.get(self.col))
-            .cloned()
+            .map(Cell::to_string)
     }
     fn copy_text(&mut self) -> Option<String> {
         if self.help {
@@ -950,7 +950,7 @@ impl App {
                 .rows
                 .iter()
                 .filter_map(|r| r.get(i))
-                .map(|v| v.width() + 2)
+                .map(|v| v.as_str().width() + 2)
                 .max()
                 .unwrap_or(CELL_WIDTH)
                 .min(1024);
@@ -1448,9 +1448,12 @@ impl App {
         if rows.len() < 3 {
             return;
         }
-        let kind = rows[1][1].clone();
-        let ttl = rows[2][1].clone();
-        let data_start = if rows.get(3).is_some_and(|r| r[0].starts_with("Length")) {
+        let kind = rows[1][1].to_string();
+        let ttl = rows[2][1].to_string();
+        let data_start = if rows
+            .get(3)
+            .is_some_and(|r| r[0].as_str().starts_with("Length"))
+        {
             4
         } else {
             3
@@ -1471,10 +1474,10 @@ impl App {
         );
         self.redis_document = None;
         if kind == "string" {
-            let document = rows.get(4).map(|r| r[1].clone()).unwrap_or_default();
-            self.result.rows = document.lines().map(|line| vec![line.to_owned()]).collect();
+            let document = rows.get(4).map(|r| r[1].to_string()).unwrap_or_default();
+            self.result.rows = document.lines().map(|line| vec![line.into()]).collect();
             if self.result.rows.is_empty() {
-                self.result.rows = vec![vec![String::new()]];
+                self.result.rows = vec![vec!["".into()]];
             }
             self.result.columns = vec!["JSON / Text".into()];
             self.redis_document = Some(document);
@@ -1647,7 +1650,10 @@ impl App {
                     .rows
                     .iter()
                     .filter(|row| {
-                        query.is_empty() || row.iter().any(|v| v.to_lowercase().contains(&query))
+                        query.is_empty()
+                            || row
+                                .iter()
+                                .any(|v| v.as_str().to_lowercase().contains(&query))
                     })
                     .cloned()
                     .collect(),
@@ -1920,11 +1926,11 @@ F4 edits filters."
             self.focus == 2,
         );
         if let Some(value) = self.result.rows.get(self.row).and_then(|r| r.get(self.col)) {
-            result_panel = result_panel.title_bottom(format!(
-                " Cell [{}, {}]: {} ",
-                self.row + 1,
-                self.col + 1,
-                value.replace('\n', " ↵ ")
+            result_panel = result_panel.title_bottom(cell_title(
+                self.row,
+                self.col,
+                self.result.columns.get(self.col),
+                value,
             ));
         }
         frame.render_widget(result_panel, response);
@@ -1986,7 +1992,7 @@ F4 edits filters."
                 .enumerate()
                 .map(|(i, c)| {
                     Span::styled(
-                        cell_text_width(c, widths[i]),
+                        cell_text_width(&c.name, widths[i]),
                         if i == self.col {
                             Style::default().fg(ACCENT).bold()
                         } else {
@@ -2008,14 +2014,21 @@ F4 edits filters."
                         r.iter()
                             .enumerate()
                             .map(|(ci, c)| {
+                                let style = if ri == self.row && ci == self.col {
+                                    selected()
+                                } else if c.is_null() {
+                                    Style::default().fg(MUTED)
+                                } else {
+                                    Style::default()
+                                };
                                 Span::styled(
-                                    cell_text_width(c, widths[ci]),
-                                    if ri == self.row && ci == self.col {
-                                        selected()
-                                    } else if ri == self.row {
-                                        Style::default().bold()
+                                    cell_text_width(c.as_str(), widths[ci]),
+                                    if c.is_null() {
+                                        style.italic()
+                                    } else if ri == self.row && ci != self.col {
+                                        style.bold()
                                     } else {
-                                        Style::default()
+                                        style
                                     },
                                 )
                             })
@@ -2110,6 +2123,20 @@ fn direction(code: KeyCode, step: i16) -> (i16, i16) {
         KeyCode::Down => (step, 0),
         KeyCode::Left => (0, -step),
         _ => (0, step),
+    }
+}
+/// Names the selected cell. NULL is spelled out so it cannot be read as the text "NULL".
+fn cell_title(row: usize, col: usize, column: Option<&ColumnInfo>, value: &Cell) -> String {
+    let kind = match column {
+        Some(column) if !column.type_name.is_empty() => format!(" {}", column.type_name),
+        _ => String::new(),
+    };
+    let (row, col) = (row + 1, col + 1);
+    if value.is_null() {
+        format!(" Cell [{row}, {col}]{kind} is NULL ")
+    } else {
+        let value = value.as_str().replace('\n', " ↵ ");
+        format!(" Cell [{row}, {col}]{kind}: {value} ")
     }
 }
 fn cell_text_width(value: &str, cell_width: usize) -> String {
@@ -2259,6 +2286,46 @@ mod tests {
         }
     }
     #[test]
+    fn null_is_distinguishable_from_the_text_null() {
+        let mut a = app();
+        a.connecting = false;
+        a.focus = 2;
+        a.result = QueryResult {
+            columns: vec![ColumnInfo {
+                name: "note".into(),
+                type_name: "TEXT".into(),
+            }],
+            rows: vec![vec![Cell::Null], vec!["NULL".into()], vec!["x".into()]],
+            ..Default::default()
+        };
+        a.row = 2;
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(100, 40)).unwrap();
+        let screen = |terminal: &Terminal<ratatui::backend::TestBackend>| {
+            let buffer = terminal.backend().buffer();
+            (0..40)
+                .map(|y| {
+                    (0..100)
+                        .map(|x| buffer[(x, y)].symbol())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        terminal.draw(|f| a.draw(f)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let first = &buffer[(a.grid.x, a.grid.y + 1)];
+        let second = &buffer[(a.grid.x, a.grid.y + 2)];
+        assert_eq!((first.symbol(), second.symbol()), ("N", "N"));
+        assert!(first.modifier.contains(Modifier::ITALIC));
+        assert!(!second.modifier.contains(Modifier::ITALIC));
+        a.row = 0;
+        terminal.draw(|f| a.draw(f)).unwrap();
+        assert!(screen(&terminal).contains("Cell [1, 1] TEXT is NULL"));
+        a.row = 1;
+        terminal.draw(|f| a.draw(f)).unwrap();
+        assert!(screen(&terminal).contains("Cell [2, 1] TEXT: NULL"));
+    }
+    #[test]
     fn unicode_cells_have_fixed_display_width() {
         assert_eq!(
             cell_text_width("hello 世界 🌍", CELL_WIDTH).width(),
@@ -2364,7 +2431,7 @@ mod tests {
         });
         wait_for_work(&mut a).await;
         assert_eq!(a.view, TableView::Definition);
-        assert!(a.result.rows[0][2].contains("CREATE TABLE"));
+        assert!(a.result.rows[0][2].as_str().contains("CREATE TABLE"));
         a.col = 2;
         a.key(KeyEvent::new(KeyCode::Enter, M::NONE));
         assert!(a.detail.as_ref().unwrap().contains("CREATE TABLE"));
@@ -2441,7 +2508,7 @@ mod tests {
         a.preview();
         wait_for_work(&mut a).await;
         assert!(a.redis_key_info.contains("string"));
-        assert!(a.result.rows.iter().any(|r| r[0].contains("42")));
+        assert!(a.result.rows.iter().any(|r| r[0].as_str().contains("42")));
         let history = History::load_from(path.clone()).unwrap();
         assert_eq!(history.entries.len(), 1);
         a.db.as_ref()

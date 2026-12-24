@@ -100,7 +100,15 @@ PostgreSQL, MySQL, and SQLite use native SQLx connections. A persistent connecti
 
 The grid retains up to 10,000 rows from the last **nonempty** result set. It drains the entire query stream so submitted statements complete, including statements after the display cap. Use SQL `LIMIT` to reduce server work and transfer volume. Multiple result sets are not individually selectable. Empty standalone `SELECT` queries retain their column headers.
 
-Columns have a fixed display width with horizontal scrolling. The selected cell appears on the result panel's bottom border. Enter opens a scrollable full-value viewer. Common scalar, date/time, decimal, JSON, UUID, and binary values are displayed where supported by each driver. Other types show an explicit unsupported-type marker. Query cancellation, autocomplete, syntax highlighting, export, and saved query history are not implemented yet.
+Columns have a fixed display width with horizontal scrolling. The selected cell appears on the result panel's bottom border. Enter opens a scrollable full-value viewer. Query cancellation, autocomplete, syntax highlighting, export, and saved query history are not implemented yet.
+
+### Values
+
+Cells show the text the server sent, so arrays, intervals, network addresses, unsigned integers, and high-precision decimals appear exactly as stored. PostgreSQL booleans are written as `true` and `false`. SQLite integers, reals, and text follow the type stored in each value.
+
+`NULL` is dimmed and italic in the grid, and the panel border reads `is NULL` when it is selected. The text `NULL` is shown like any other text. The border also shows the column type when the driver reports one.
+
+Binary values are shown as hex: `\x…` in PostgreSQL and `0x…` elsewhere. The MySQL driver reports text with a `_bin` collation, including MariaDB JSON, as a binary type. In those columns, readable UTF-8 is shown as text and anything else as hex.
 
 ## Copy and paste
 
@@ -154,20 +162,20 @@ python3 scripts/smoke_tui.py
 
 The Python smoke test uses a real Unix pseudo-terminal, an isolated config directory, and SQLite in memory. It exercises connection entry, bracketed paste, multiline SQL execution, function keys, history creation, and clean exit.
 
-Five server integration tests are explicitly ignored in the default run. Run them against dedicated test databases:
+Seven server integration tests are explicitly ignored in the default run. Run them against dedicated test databases:
 
 ```sh
 DBRUST_TEST_POSTGRES_URL='postgres://user:password@localhost/testdb' \
-  cargo test postgres_session_when_configured -- --ignored
+  cargo test postgres_ -- --ignored
 DBRUST_TEST_MYSQL_URL='mysql://user:password@localhost/testdb' \
-  cargo test mysql_session_when_configured -- --ignored
+  cargo test mysql_ -- --ignored
 DBRUST_TEST_REDIS_URL='redis://:password@localhost:6379/0' \
   cargo test redis_ -- --ignored
 DBRUST_TEST_REDIS_URL='redis://:password@localhost:6379/0' \
   python3 scripts/smoke_redis_tui.py
 ```
 
-SQLite, PostgreSQL 18, Redis 8, Valkey 8, and MariaDB 11 (MySQL protocol) have been exercised against real database engines. KeyDB uses the same standalone RESP path but has not been live-tested separately.
+SQLite, PostgreSQL 18, Redis 8, Valkey 8, MySQL 8.4, and MariaDB 11 have been exercised against real database engines. KeyDB uses the same standalone RESP path but has not been live-tested separately.
 
 ## Code layout
 

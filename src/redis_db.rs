@@ -219,9 +219,10 @@ impl RedisStore {
             let value: Value = cmd.query_async(&mut self.connection).await?;
             result.statements += 1;
             if result.rows.len() < crate::db::ROW_LIMIT {
-                result
-                    .rows
-                    .push(vec![args[0].to_ascii_uppercase(), format_value(&value)]);
+                result.rows.push(vec![
+                    args[0].to_ascii_uppercase().into(),
+                    format_value(&value).into(),
+                ]);
             } else {
                 result.truncated = true;
             }
@@ -248,13 +249,13 @@ impl RedisStore {
             columns: vec!["Property / item".into(), "Value".into()],
             rows: vec![
                 vec!["Key".into(), label.into()],
-                vec!["Type".into(), kind.clone()],
+                vec!["Type".into(), kind.as_str().into()],
                 vec![
                     "TTL".into(),
                     match ttl {
                         -1 => "No expiry".into(),
                         -2 => "Key expired or was deleted".into(),
-                        n => format!("{n} ms"),
+                        n => format!("{n} ms").into(),
                     },
                 ],
             ],
@@ -275,13 +276,13 @@ impl RedisStore {
                     .await?;
                 result
                     .rows
-                    .push(vec!["Length (bytes)".into(), size.to_string()]);
+                    .push(vec!["Length (bytes)".into(), size.to_string().into()]);
                 let value = String::from_utf8(data.clone())
                     .ok()
                     .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
                     .map(|v| serde_json::to_string_pretty(&v).unwrap())
                     .unwrap_or_else(|| bytes_text(&data));
-                result.rows.push(vec!["Value".into(), value]);
+                result.rows.push(vec!["Value".into(), value.into()]);
                 result.truncated = size > 65536;
             }
             "list" => {
@@ -295,12 +296,14 @@ impl RedisStore {
                     .arg(PREVIEW_LIMIT - 1)
                     .query_async(&mut self.connection)
                     .await?;
-                result.rows.push(vec!["Length".into(), size.to_string()]);
+                result
+                    .rows
+                    .push(vec!["Length".into(), size.to_string().into()]);
                 result.rows.extend(
                     values
                         .into_iter()
                         .enumerate()
-                        .map(|(i, v)| vec![i.to_string(), bytes_text(&v)]),
+                        .map(|(i, v)| vec![i.to_string().into(), bytes_text(&v).into()]),
                 );
                 result.truncated = size > PREVIEW_LIMIT;
             }
@@ -326,14 +329,16 @@ impl RedisStore {
                     .arg(&key)
                     .query_async(&mut self.connection)
                     .await?;
-                result.rows.push(vec!["Length".into(), size.to_string()]);
+                result
+                    .rows
+                    .push(vec!["Length".into(), size.to_string().into()]);
                 if kind == "set" {
                     result.rows.extend(
                         items
                             .iter()
                             .take(PREVIEW_LIMIT)
                             .enumerate()
-                            .map(|(i, v)| vec![i.to_string(), bytes_text(v)]),
+                            .map(|(i, v)| vec![i.to_string().into(), bytes_text(v).into()]),
                     );
                 } else {
                     result.rows.extend(
@@ -342,7 +347,7 @@ impl RedisStore {
                             .0
                             .iter()
                             .take(PREVIEW_LIMIT)
-                            .map(|p| vec![bytes_text(&p[0]), bytes_text(&p[1])]),
+                            .map(|p| vec![bytes_text(&p[0]).into(), bytes_text(&p[1]).into()]),
                     );
                 }
                 // SCAN COUNT is a hint, so advertise a preview rather than a complete collection.
@@ -361,15 +366,18 @@ impl RedisStore {
                     .arg(PREVIEW_LIMIT)
                     .query_async(&mut self.connection)
                     .await?;
-                result.rows.push(vec!["Length".into(), size.to_string()]);
+                result
+                    .rows
+                    .push(vec!["Length".into(), size.to_string().into()]);
                 if let Value::Array(entries) = value {
                     for entry in entries {
                         if let Value::Array(parts) = entry
                             && parts.len() == 2
                         {
-                            result
-                                .rows
-                                .push(vec![format_value(&parts[0]), format_value(&parts[1])]);
+                            result.rows.push(vec![
+                                format_value(&parts[0]).into(),
+                                format_value(&parts[1]).into(),
+                            ]);
                         }
                     }
                 }
@@ -455,7 +463,7 @@ mod tests {
         for key in keys {
             let r = store.inspect(&key.name).await.unwrap();
             assert!(r.rows.len() > 3);
-            assert!(!r.rows[1][1].is_empty());
+            assert!(!r.rows[1][1].as_str().is_empty());
         }
         let r = store.execute("GET dbrust:string").await.unwrap();
         assert_eq!(r.rows[0][1], "{\"hello\":42}");

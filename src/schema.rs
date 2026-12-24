@@ -94,7 +94,11 @@ mod tests {
         let fks = db.inspect(&table, TableView::ForeignKeys).await.unwrap();
         assert_eq!(fks.rows[0][2], "parent");
         let ddl = db.inspect(&table, TableView::Definition).await.unwrap();
-        assert!(ddl.rows.iter().any(|r| r[2].contains("REFERENCES")));
+        assert!(
+            ddl.rows
+                .iter()
+                .any(|r| r[2].as_str().contains("REFERENCES"))
+        );
         assert!(
             db.inspect(&table, TableView::Records)
                 .await

@@ -1,4 +1,4 @@
-use anyhow::{Result, bail};
+use anyhow::{Result, anyhow, bail};
 use futures_util::TryStreamExt;
 use sqlx::{Column, Connection, Either, Executor, Row, TypeInfo, ValueRef};
 use std::time::Instant;
@@ -34,36 +34,146 @@ impl TableName {
         format!("SELECT * FROM {name} LIMIT 1000;")
     }
 }
+/// One value as the server wrote it. `Null` stays distinct from the text "NULL".
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Cell {
+    Null,
+    Text(String),
+}
+impl Cell {
+    pub fn is_null(&self) -> bool {
+        matches!(self, Self::Null)
+    }
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Null => "NULL",
+            Self::Text(text) => text,
+        }
+    }
+    fn hex(bytes: &[u8]) -> Self {
+        use std::fmt::Write;
+        let mut text = String::with_capacity(2 + bytes.len() * 2);
+        text.push_str("0x");
+        for byte in bytes {
+            let _ = write!(text, "{byte:02x}");
+        }
+        Self::Text(text)
+    }
+}
+impl std::fmt::Display for Cell {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+impl From<String> for Cell {
+    fn from(text: String) -> Self {
+        Self::Text(text)
+    }
+}
+impl From<&str> for Cell {
+    fn from(text: &str) -> Self {
+        Self::Text(text.into())
+    }
+}
+/// Compares text only: a NULL never equals the string "NULL".
+impl PartialEq<&str> for Cell {
+    fn eq(&self, other: &&str) -> bool {
+        matches!(self, Self::Text(text) if text == other)
+    }
+}
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ColumnInfo {
+    pub name: String,
+    /// Type name reported by the driver; empty when it is unknown.
+    pub type_name: String,
+}
+impl From<&str> for ColumnInfo {
+    fn from(name: &str) -> Self {
+        Self {
+            name: name.into(),
+            type_name: String::new(),
+        }
+    }
+}
+fn column_info<C: Column>(columns: &[C]) -> Vec<ColumnInfo> {
+    columns
+        .iter()
+        .map(|column| ColumnInfo {
+            name: column.name().into(),
+            type_name: match column.type_info().name() {
+                "NULL" => String::new(),
+                name => name.into(),
+            },
+        })
+        .collect()
+}
 #[derive(Default, Debug)]
 pub struct QueryResult {
-    pub columns: Vec<String>,
-    pub rows: Vec<Vec<String>>,
+    pub columns: Vec<ColumnInfo>,
+    pub rows: Vec<Vec<Cell>>,
     pub affected: u64,
     pub elapsed_ms: u128,
     pub truncated: bool,
     pub statements: usize,
 }
 
-macro_rules! cell {
-    ($row:expr, $i:expr $(, $extra:ty)*) => {{
-        let row = $row;
-        let i = $i;
-        if row.try_get_raw(i)?.is_null() { "NULL".to_string() }
-        else if let Ok(v) = row.try_get::<String,_>(i) { v }
-        else if let Ok(v) = row.try_get::<i64,_>(i) { v.to_string() }
-        else if let Ok(v) = row.try_get::<i32,_>(i) { v.to_string() }
-        else if let Ok(v) = row.try_get::<i16,_>(i) { v.to_string() }
-        else if let Ok(v) = row.try_get::<f64,_>(i) { v.to_string() }
-        else if let Ok(v) = row.try_get::<f32,_>(i) { v.to_string() }
-        else if let Ok(v) = row.try_get::<bool,_>(i) { v.to_string() }
-        $(else if let Ok(v) = row.try_get::<$extra,_>(i) { v.to_string() })*
-        else if let Ok(v) = row.try_get::<Vec<u8>,_>(i) {
-            format!("0x{}", v.iter().map(|b| format!("{b:02x}")).collect::<String>())
-        } else { format!("<{}: unsupported display>", row.column(i).type_info().name()) }
-    }};
+// `raw_sql` uses each server's text protocol, so PostgreSQL and MySQL already send
+// every type as text. Showing that text avoids lossy conversions through Rust types.
+fn postgres_cell(row: &sqlx::postgres::PgRow, i: usize) -> Result<Cell> {
+    let value = row.try_get_raw(i)?;
+    if value.is_null() {
+        return Ok(Cell::Null);
+    }
+    let boolean = value.type_info().name() == "BOOL";
+    Ok(match value.as_str() {
+        Ok("t") if boolean => "true".into(),
+        Ok("f") if boolean => "false".into(),
+        Ok(text) => text.into(),
+        // SQL_ASCII databases can return bytes that are not valid UTF-8.
+        Err(_) => Cell::hex(value.as_bytes().map_err(|e| anyhow!(e))?),
+    })
+}
+fn mysql_cell(row: &sqlx::mysql::MySqlRow, i: usize) -> Result<Cell> {
+    if row.try_get_raw(i)?.is_null() {
+        return Ok(Cell::Null);
+    }
+    let type_name = row.column(i).type_info().name();
+    if type_name == "BIT" {
+        return Ok(row.try_get_unchecked::<u64, _>(i)?.to_string().into());
+    }
+    let bytes = row.try_get_unchecked::<&[u8], _>(i)?;
+    // The driver reports text with a `_bin` collation (including MariaDB JSON) as a
+    // binary type and hides the collation, so readable values are shown as text.
+    let readable = |text: &str| {
+        !text
+            .chars()
+            .any(|c| c.is_control() && !matches!(c, '\t' | '\n' | '\r'))
+    };
+    let binary = type_name.ends_with("BINARY") || type_name.ends_with("BLOB");
+    Ok(match std::str::from_utf8(bytes) {
+        Ok(text) if type_name != "GEOMETRY" && (!binary || readable(text)) => text.into(),
+        _ => Cell::hex(bytes),
+    })
+}
+fn sqlite_cell(row: &sqlx::sqlite::SqliteRow, i: usize) -> Result<Cell> {
+    let value = row.try_get_raw(i)?;
+    if value.is_null() {
+        return Ok(Cell::Null);
+    }
+    // SQLite types belong to values, not columns.
+    Ok(match value.type_info().name() {
+        "INTEGER" => row.try_get_unchecked::<i64, _>(i)?.to_string().into(),
+        // Debug keeps the decimal point, so 1.0 is not mistaken for an integer.
+        "REAL" => format!("{:?}", row.try_get_unchecked::<f64, _>(i)?).into(),
+        "TEXT" => match row.try_get_unchecked::<&str, _>(i) {
+            Ok(text) => text.into(),
+            Err(_) => Cell::hex(row.try_get_unchecked::<&[u8], _>(i)?),
+        },
+        _ => Cell::hex(row.try_get_unchecked::<&[u8], _>(i)?),
+    })
 }
 macro_rules! execute {
-    ($conn:expr, $sql:expr $(, $extra:ty)*) => {{
+    ($conn:expr, $sql:expr, $cell:path) => {{
         let mut result = QueryResult::default();
         let mut stream = sqlx::raw_sql($sql).fetch_many(&mut *$conn);
         let mut new_set = true;
@@ -76,26 +186,35 @@ macro_rules! execute {
                 }
                 Either::Right(row) => {
                     if new_set {
-                        result.columns = row.columns().iter().map(|c| c.name().to_owned()).collect();
+                        result.columns = column_info(row.columns());
                         result.rows.clear();
                         result.truncated = false;
                         new_set = false;
                     }
                     if result.rows.len() < ROW_LIMIT {
                         let mut values = Vec::with_capacity(row.len());
-                        for i in 0..row.len() { values.push(cell!(&row, i $(, $extra)*)); }
+                        for i in 0..row.len() {
+                            values.push($cell(&row, i)?);
+                        }
                         result.rows.push(values);
-                    } else { result.truncated = true; }
+                    } else {
+                        result.truncated = true;
+                    }
                 }
             }
         }
         drop(stream);
         // Describe only a successful, single SELECT. Preparing a multi-statement
         // script on PostgreSQL would itself fail and abort an open transaction.
-        if result.columns.is_empty() && result.statements == 1
-            && $sql.split_whitespace().next().is_some_and(|word| word.eq_ignore_ascii_case("select")) {
+        if result.columns.is_empty()
+            && result.statements == 1
+            && $sql
+                .split_whitespace()
+                .next()
+                .is_some_and(|word| word.eq_ignore_ascii_case("select"))
+        {
             if let Ok(description) = (&mut *$conn).describe($sql).await {
-                result.columns = description.columns().iter().map(|c| c.name().to_owned()).collect();
+                result.columns = column_info(description.columns());
             }
         }
         result
@@ -129,38 +248,10 @@ impl Database {
         }
         let start = Instant::now();
         let mut result = match self {
-            Self::Postgres(c) => execute!(
-                c,
-                sql,
-                chrono::NaiveDateTime,
-                chrono::DateTime<chrono::Utc>,
-                chrono::NaiveDate,
-                chrono::NaiveTime,
-                uuid::Uuid,
-                serde_json::Value,
-                rust_decimal::Decimal
-            ),
-            Self::Mysql(c) => execute!(
-                c,
-                sql,
-                u64,
-                u32,
-                u16,
-                u8,
-                chrono::NaiveDateTime,
-                chrono::NaiveDate,
-                chrono::NaiveTime,
-                serde_json::Value,
-                rust_decimal::Decimal
-            ),
+            Self::Postgres(c) => execute!(c, sql, postgres_cell),
+            Self::Mysql(c) => execute!(c, sql, mysql_cell),
+            Self::Sqlite(c) => execute!(c, sql, sqlite_cell),
             Self::Redis(_) => unreachable!(),
-            Self::Sqlite(c) => execute!(
-                c,
-                sql,
-                chrono::NaiveDateTime,
-                chrono::NaiveDate,
-                chrono::NaiveTime
-            ),
         };
         result.elapsed_ms = start.elapsed().as_millis();
         Ok(result)
@@ -227,8 +318,8 @@ impl Database {
             .rows
             .into_iter()
             .map(|r| TableName {
-                schema: r[0].clone(),
-                name: r[1].clone(),
+                schema: r[0].to_string(),
+                name: r[1].to_string(),
             })
             .collect())
     }
@@ -237,12 +328,39 @@ impl Database {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn names(result: &QueryResult) -> Vec<&str> {
+        result.columns.iter().map(|c| c.name.as_str()).collect()
+    }
+    #[tokio::test]
+    async fn sqlite_values_keep_null_and_storage_class() {
+        let mut db = Database::connect("sqlite::memory:").await.unwrap();
+        let r = db
+            .execute("CREATE TABLE v (a TEXT, b TEXT, r REAL, big INTEGER, flag BOOLEAN, day DATETIME, bad TEXT); INSERT INTO v VALUES (NULL, 'NULL', 1.0, 9223372036854775807, 1, '2026-01-02', CAST(X'ff41' AS TEXT)); SELECT * FROM v")
+            .await
+            .unwrap();
+        assert!(r.rows[0][0].is_null());
+        assert_ne!(r.rows[0][0], "NULL");
+        assert_eq!(
+            r.rows[0][1..],
+            [
+                "NULL",
+                "1.0",
+                "9223372036854775807",
+                "1",
+                "2026-01-02",
+                "0xff41"
+            ]
+        );
+        assert_eq!(r.columns[2].type_name, "REAL");
+        assert_eq!(r.columns[3].type_name, "INTEGER");
+    }
     #[tokio::test]
     async fn sqlite_full_session_and_multi_statement() {
         let mut db = Database::connect("sqlite::memory:").await.unwrap();
         let r = db.execute("CREATE TABLE \"a b\" (id INTEGER, title TEXT, data BLOB); INSERT INTO \"a b\" VALUES (42, 'hello 🌍', X'00FF'); SELECT *, NULL AS missing FROM \"a b\";").await.unwrap();
-        assert_eq!(r.rows[0], ["42", "hello 🌍", "0x00ff", "NULL"]);
-        assert_eq!(r.columns, ["id", "title", "data", "missing"]);
+        assert_eq!(r.rows[0][..3], ["42", "hello 🌍", "0x00ff"]);
+        assert!(r.rows[0][3].is_null());
+        assert_eq!(names(&r), ["id", "title", "data", "missing"]);
         assert_eq!(r.statements, 3);
         let tables = db.tables().await.unwrap();
         assert_eq!(tables[0].name, "a b");
@@ -280,7 +398,7 @@ mod tests {
             .await
             .unwrap();
         assert!(r.rows.is_empty());
-        assert_eq!(r.columns, ["id", "name"]);
+        assert_eq!(names(&r), ["id", "name"]);
     }
     #[tokio::test]
     #[ignore = "requires DBRUST_TEST_POSTGRES_URL"]
@@ -289,9 +407,10 @@ mod tests {
         let mut db = Database::connect(&url).await.unwrap();
         let r=db.execute("SELECT 42::bigint AS id, true AS enabled, 1.25::numeric AS amount, '{\"a\":1}'::jsonb AS doc, '2026-11-10'::date AS day, NULL::text AS missing").await.unwrap();
         assert_eq!(
-            r.rows[0],
-            ["42", "true", "1.25", "{\"a\":1}", "2026-11-10", "NULL"]
+            r.rows[0][..5],
+            ["42", "true", "1.25", "{\"a\": 1}", "2026-11-10"]
         );
+        assert!(r.rows[0][5].is_null());
         let r=db.execute("CREATE TEMP TABLE dbrust_test (id integer); INSERT INTO dbrust_test VALUES (7); SELECT * FROM dbrust_test;").await.unwrap();
         assert_eq!(r.rows[0][0], "7");
         assert!(db.execute("SELECT broken FROM nowhere").await.is_err());
@@ -303,7 +422,7 @@ mod tests {
             .await
             .unwrap()
             .rows[0][0]
-            .clone();
+            .to_string();
         let table = TableName {
             schema,
             name: "dbrust_child".into(),
@@ -317,7 +436,11 @@ mod tests {
                 assert_eq!(r.rows.len(), 1);
             }
             if view == crate::schema::TableView::Definition {
-                assert!(r.rows.iter().any(|r| r[2].contains("GENERATED ALWAYS AS")));
+                assert!(
+                    r.rows
+                        .iter()
+                        .any(|r| r[2].as_str().contains("GENERATED ALWAYS AS"))
+                );
             }
         }
         db.execute("BEGIN").await.unwrap();
@@ -334,6 +457,54 @@ mod tests {
         );
     }
     #[tokio::test]
+    #[ignore = "requires DBRUST_TEST_POSTGRES_URL"]
+    async fn postgres_values_match_server_text_when_configured() {
+        let url = std::env::var("DBRUST_TEST_POSTGRES_URL").expect("Set DBRUST_TEST_POSTGRES_URL");
+        let mut db = Database::connect(&url).await.unwrap();
+        db.execute("CREATE TYPE pg_temp.mood AS ENUM ('happy'); CREATE TYPE pg_temp.pair AS (a int, b text); CREATE DOMAIN pg_temp.positive AS int CHECK (VALUE > 0)")
+            .await
+            .unwrap();
+        for (expression, expected) in [
+            ("ARRAY['a','b c']", "{a,\"b c\"}"),
+            ("ARRAY[[1,2],[3,NULL]]", "{{1,2},{3,NULL}}"),
+            ("interval '1 day 2 hours'", "1 day 02:00:00"),
+            ("'10.0.0.1'::inet", "10.0.0.1"),
+            ("'infinity'::timestamptz", "infinity"),
+            (
+                "'2026-01-02 03:04:05.6+00'::timestamptz",
+                "2026-01-02 03:04:05.6+00",
+            ),
+            ("'03:04:05+00'::timetz", "03:04:05+00"),
+            ("'NaN'::numeric", "NaN"),
+            (
+                "0.12345678901234567890123456789012345678::numeric",
+                "0.12345678901234567890123456789012345678",
+            ),
+            (
+                "123456789012345678901234567890123::numeric",
+                "123456789012345678901234567890123",
+            ),
+            ("0.1::float8", "0.1"),
+            ("int4range(1,5)", "[1,5)"),
+            ("1::oid", "1"),
+            ("B'101'", "101"),
+            ("false", "false"),
+            ("'t'::text", "t"),
+            ("'\\x00ff'::bytea", "\\x00ff"),
+            ("'{\"b\":1,\"a\":1.10}'::json", "{\"b\":1,\"a\":1.10}"),
+            ("'happy'::pg_temp.mood", "happy"),
+            ("ROW(1,'x')::pg_temp.pair", "(1,x)"),
+            ("5::pg_temp.positive", "5"),
+            ("'NULL'::text", "NULL"),
+        ] {
+            let r = db.execute(&format!("SELECT {expression}")).await.unwrap();
+            assert_eq!(r.rows[0][0], expected, "{expression}");
+        }
+        let r = db.execute("SELECT NULL::int[]").await.unwrap();
+        assert!(r.rows[0][0].is_null());
+        assert_eq!(r.columns[0].type_name, "INT4[]");
+    }
+    #[tokio::test]
     #[ignore = "requires DBRUST_TEST_MYSQL_URL"]
     async fn mysql_session_when_configured() {
         let url = std::env::var("DBRUST_TEST_MYSQL_URL").expect("Set DBRUST_TEST_MYSQL_URL");
@@ -342,10 +513,11 @@ mod tests {
             .execute("SELECT 42 AS id, CAST(1.25 AS DECIMAL(5,2)) AS amount, NULL AS missing")
             .await
             .unwrap();
-        assert_eq!(r.rows[0], ["42", "1.25", "NULL"]);
+        assert_eq!(r.rows[0][..2], ["42", "1.25"]);
+        assert!(r.rows[0][2].is_null());
         assert!(db.tables().await.is_ok());
-        db.execute("CREATE TABLE dbrust_parent(id INTEGER PRIMARY KEY); CREATE TABLE dbrust_child(id INTEGER PRIMARY KEY, parent_id INTEGER REFERENCES dbrust_parent(id), name VARCHAR(50) DEFAULT 'hello'); CREATE INDEX dbrust_child_name ON dbrust_child(name);").await.unwrap();
-        let schema = db.execute("SELECT DATABASE()").await.unwrap().rows[0][0].clone();
+        db.execute("CREATE TABLE dbrust_parent(id INTEGER PRIMARY KEY); CREATE TABLE dbrust_child(id INTEGER PRIMARY KEY, parent_id INTEGER, name VARCHAR(50) DEFAULT 'hello', FOREIGN KEY (parent_id) REFERENCES dbrust_parent(id)); CREATE INDEX dbrust_child_name ON dbrust_child(name);").await.unwrap();
+        let schema = db.execute("SELECT DATABASE()").await.unwrap().rows[0][0].to_string();
         let table = TableName {
             schema,
             name: "dbrust_child".into(),
@@ -362,11 +534,61 @@ mod tests {
                 assert_eq!(r.rows.len(), 1);
             }
             if view == crate::schema::TableView::Definition {
-                assert!(r.rows[0][1].contains("CREATE TABLE"));
+                assert!(r.rows[0][1].as_str().contains("CREATE TABLE"));
             }
         }
         db.execute("DROP TABLE dbrust_child; DROP TABLE dbrust_parent;")
             .await
             .unwrap();
+    }
+    #[tokio::test]
+    #[ignore = "requires DBRUST_TEST_MYSQL_URL"]
+    async fn mysql_values_match_server_text_when_configured() {
+        let url = std::env::var("DBRUST_TEST_MYSQL_URL").expect("Set DBRUST_TEST_MYSQL_URL");
+        let mut db = Database::connect(&url).await.unwrap();
+        let r = db
+            .execute(
+                "CREATE TEMPORARY TABLE dbrust_values (
+                    id BIGINT UNSIGNED, qty INT UNSIGNED, tiny TINYINT UNSIGNED, flag TINYINT(1),
+                    ts TIMESTAMP NULL, long_time TIME, before_midnight TIME, amount DECIMAL(40,30),
+                    bits BIT(3), doc JSON, code VARCHAR(10) COLLATE utf8mb4_bin, kind ENUM('a','b'),
+                    raw_bytes VARBINARY(4), place POINT, word VARCHAR(10), missing INT UNSIGNED);
+                INSERT INTO dbrust_values VALUES (18446744073709551615, 7, 255, 1,
+                    '2026-01-02 03:04:05', '100:00:00', '-01:00:00', 1.123456789012345678901234567890,
+                    b'101', '{\"a\": 1}', 'Straße', 'a', X'00FF', POINT(1,2), 'NULL', NULL);
+                SELECT * FROM dbrust_values",
+            )
+            .await
+            .unwrap();
+        let row = &r.rows[0];
+        assert_eq!(
+            row[..13],
+            [
+                "18446744073709551615",
+                "7",
+                "255",
+                "1",
+                "2026-01-02 03:04:05",
+                "100:00:00",
+                "-01:00:00",
+                "1.123456789012345678901234567890",
+                "5",
+                "{\"a\": 1}",
+                "Straße",
+                "a",
+                "0x00ff"
+            ]
+        );
+        assert!(row[13].as_str().starts_with("0x"));
+        assert_eq!(row[14], "NULL");
+        assert!(row[15].is_null());
+        assert_eq!(r.columns[1].type_name, "INT UNSIGNED");
+        let table = "dbrust_listed";
+        db.execute(&format!("CREATE TABLE {table} (id INT)"))
+            .await
+            .unwrap();
+        let listed = db.tables().await.unwrap();
+        db.execute(&format!("DROP TABLE {table}")).await.unwrap();
+        assert!(listed.iter().any(|t| t.name == table));
     }
 }
