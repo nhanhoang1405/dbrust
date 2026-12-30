@@ -119,6 +119,41 @@ pub fn statement_at(sql: &str, dialect: Dialect, cursor: usize) -> Option<Range<
     all.get(if introduced { next } else { current }).cloned()
 }
 
+/// Sorted. Leaves out words such as NAME and TYPE, which are far more often column names.
+#[rustfmt::skip]
+pub const KEYWORDS: &[&str] = &[
+    "ADD", "ALL", "ALTER", "ANALYZE", "AND", "ANY", "AS",
+    "ASC", "BEGIN", "BETWEEN", "BY", "CASCADE", "CASE", "CAST",
+    "CHECK", "COLLATE", "COLUMN", "COMMIT", "CONFLICT", "CONSTRAINT", "CREATE",
+    "CROSS", "CURRENT_DATE", "CURRENT_TIMESTAMP", "DATABASE", "DEFAULT", "DELETE", "DESC",
+    "DESCRIBE", "DISTINCT", "DO", "DROP", "ELSE", "END", "EXCEPT",
+    "EXISTS", "EXPLAIN", "FALSE", "FETCH", "FOR", "FOREIGN", "FROM",
+    "FULL", "FUNCTION", "GRANT", "GROUP", "HAVING", "IF", "ILIKE",
+    "IN", "INDEX", "INNER", "INSERT", "INTERSECT", "INTERVAL", "INTO",
+    "IS", "JOIN", "KEY", "LATERAL", "LEFT", "LIKE", "LIMIT",
+    "MATERIALIZED", "NATURAL", "NOT", "NULL", "NULLS", "OFFSET", "ON",
+    "OR", "ORDER", "OUTER", "OVER", "PARTITION", "PRAGMA", "PRIMARY",
+    "PROCEDURE", "RECURSIVE", "REFERENCES", "REPLACE", "RETURNING", "REVOKE", "RIGHT",
+    "ROLLBACK", "ROWS", "SAVEPOINT", "SCHEMA", "SELECT", "SET", "SHOW",
+    "TABLE", "TEMPORARY", "THEN", "TO", "TRANSACTION", "TRIGGER", "TRUE",
+    "TRUNCATE", "UNION", "UNIQUE", "UPDATE", "USE", "USING", "VACUUM",
+    "VALUES", "VIEW", "WHEN", "WHERE", "WINDOW", "WITH",
+];
+pub fn is_keyword(word: &str) -> bool {
+    KEYWORDS
+        .binary_search(&word.to_ascii_uppercase().as_str())
+        .is_ok()
+}
+/// Whether to suggest a keyword for this database.
+pub fn has_keyword(dialect: Dialect, keyword: &str) -> bool {
+    match keyword {
+        "ILIKE" | "MATERIALIZED" => dialect == Dialect::Postgres,
+        "PRAGMA" => dialect == Dialect::Sqlite,
+        "DESCRIBE" | "USE" => dialect == Dialect::Mysql,
+        "SHOW" | "TRUNCATE" | "GRANT" | "REVOKE" => dialect != Dialect::Sqlite,
+        _ => true,
+    }
+}
 pub fn quote_name(name: &str, dialect: Dialect) -> String {
     let quote = if dialect == Dialect::Mysql { "`" } else { "\"" };
     format!("{quote}{}{quote}", name.replace(quote, &quote.repeat(2)))

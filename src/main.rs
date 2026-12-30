@@ -1,5 +1,6 @@
 mod app;
 mod clipboard;
+mod complete;
 mod connection;
 mod db;
 mod json;

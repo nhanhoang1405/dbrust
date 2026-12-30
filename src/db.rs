@@ -1,4 +1,7 @@
-use crate::sql::{self, Dialect, quote_name, quote_text};
+use crate::{
+    complete::Columns,
+    sql::{self, Dialect, quote_name, quote_text},
+};
 use anyhow::{Result, anyhow, bail};
 use futures_util::TryStreamExt;
 use sqlx::{Column, Connection, Either, Executor, Row, TypeInfo, ValueRef};
@@ -14,7 +17,7 @@ pub enum Database {
     Sqlite(sqlx::SqliteConnection),
     Redis(Box<crate::redis_db::RedisStore>),
 }
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct TableName {
     pub schema: String,
     pub name: String,
@@ -514,6 +517,52 @@ impl Database {
             })
             .collect())
     }
+    /// The columns of every listed table, in table order.
+    pub async fn columns(&mut self, tables: &[TableName]) -> Result<Columns> {
+        // Read without `run`, because there can be more columns than ROW_LIMIT.
+        macro_rules! read {
+            ($conn:expr, $sql:expr, $cell:path) => {{
+                let mut columns = Columns::new();
+                let mut rows = sqlx::raw_sql($sql).fetch(&mut *$conn);
+                while let Some(row) = rows.try_next().await? {
+                    let table = TableName {
+                        schema: $cell(&row, 0)?.to_string(),
+                        name: $cell(&row, 1)?.to_string(),
+                    };
+                    let column = $cell(&row, 2)?.to_string();
+                    columns.entry(table).or_insert_with(Vec::new).push(column);
+                }
+                columns
+            }};
+        }
+        Ok(match self {
+            Self::Redis(_) => Columns::new(),
+            Self::Postgres(c) => read!(
+                c,
+                "SELECT n.nspname::text, t.relname::text, a.attname::text FROM pg_attribute a JOIN pg_class t ON t.oid=a.attrelid JOIN pg_namespace n ON n.oid=t.relnamespace WHERE a.attnum>0 AND NOT a.attisdropped AND t.relkind IN ('r','p','v','m','f') AND n.nspname NOT IN ('pg_catalog','information_schema','pg_toast') ORDER BY t.oid, a.attnum",
+                postgres_cell
+            ),
+            Self::Mysql(c) => read!(
+                c,
+                "SELECT table_schema, table_name, column_name FROM information_schema.columns WHERE table_schema = DATABASE() ORDER BY table_name, ordinal_position",
+                mysql_cell
+            ),
+            Self::Sqlite(_) => {
+                let mut columns = Columns::new();
+                for table in tables {
+                    let name = quote_text(&table.name, Dialect::Sqlite);
+                    let sql =
+                        format!("SELECT name FROM pragma_table_xinfo({name}) WHERE hidden<>1");
+                    // A view can refer to a table that no longer exists.
+                    if let Ok(found) = self.execute(&sql).await {
+                        let names = found.rows.iter().map(|row| row[0].to_string());
+                        columns.insert(table.clone(), names.collect());
+                    }
+                }
+                columns
+            }
+        })
+    }
 }
 
 #[cfg(test)]
@@ -827,5 +876,55 @@ mod tests {
         let listed = db.tables().await.unwrap();
         db.execute(&format!("DROP TABLE {table}")).await.unwrap();
         assert!(listed.iter().any(|t| t.name == table));
+    }
+    #[tokio::test]
+    #[ignore = "requires a running PostgreSQL server"]
+    async fn postgres_columns_are_complete_and_in_order() {
+        let url = std::env::var("DBRUST_TEST_POSTGRES_URL").expect("Set DBRUST_TEST_POSTGRES_URL");
+        let mut db = Database::connect(&url).await.unwrap();
+        // More columns than a result can hold.
+        db.execute(
+            "DROP SCHEMA IF EXISTS dbrust_columns CASCADE; CREATE SCHEMA dbrust_columns;
+             DO $$ DECLARE names text; BEGIN
+               SELECT string_agg('c' || i || ' int', ',') INTO names FROM generate_series(1, 1500) i;
+               FOR t IN 1..7 LOOP
+                 EXECUTE 'CREATE TABLE dbrust_columns.t' || t || '(' || names || ')';
+               END LOOP;
+             END $$;
+             CREATE TABLE dbrust_columns.\"Odd\"(z int, gone int, a int);
+             ALTER TABLE dbrust_columns.\"Odd\" DROP COLUMN gone;
+             CREATE MATERIALIZED VIEW dbrust_columns.m AS SELECT 1 AS one",
+        )
+        .await
+        .unwrap();
+        let columns = db.columns(&[]).await.unwrap();
+        let of = |name: &str| {
+            let schema = "dbrust_columns".into();
+            let name = name.into();
+            &columns[&TableName { schema, name }]
+        };
+        assert_eq!(of("Odd"), &["z", "a"]);
+        assert_eq!(of("m"), &["one"]);
+        assert_eq!((of("t7").len(), of("t7")[1499].as_str()), (1500, "c1500"));
+        assert!(!columns.keys().any(|t| t.schema == "pg_catalog"));
+        db.execute("DROP SCHEMA dbrust_columns CASCADE")
+            .await
+            .unwrap();
+    }
+    #[tokio::test]
+    #[ignore = "requires a running MySQL server"]
+    async fn mysql_columns_are_in_table_order() {
+        let url = std::env::var("DBRUST_TEST_MYSQL_URL").expect("Set DBRUST_TEST_MYSQL_URL");
+        let mut db = Database::connect(&url).await.unwrap();
+        db.execute(
+            "DROP TABLE IF EXISTS dbrust_columns; CREATE TABLE dbrust_columns(z int, `a b` int)",
+        )
+        .await
+        .unwrap();
+        let columns = db.columns(&[]).await.unwrap();
+        let tables = db.tables().await.unwrap();
+        let table = tables.iter().find(|t| t.name == "dbrust_columns").unwrap();
+        assert_eq!(columns[table], ["z", "a b"]);
+        db.execute("DROP TABLE dbrust_columns").await.unwrap();
     }
 }

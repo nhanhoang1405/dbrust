@@ -222,7 +222,10 @@ async fn sqlite_app(setup: &str) -> App {
     session.execute(setup).await.unwrap();
     let mut a = app();
     a.connecting = false;
-    a.tables = TableBrowser::new(session.tables().await.unwrap().0);
+    let tables = session.tables().await.unwrap().0;
+    a.columns = session.columns(&tables).await;
+    a.dialect = session.dialect();
+    a.tables = TableBrowser::new(tables);
     a.session = Some(Arc::new(Mutex::new(session)));
     a
 }
@@ -641,6 +644,7 @@ async fn switching_from_redis_to_sql_clears_inspector_but_preserves_clipboard() 
         Ok(Connected {
             session: memory().await,
             tables: vec![],
+            columns: Columns::default(),
             snapshot: BrowserSnapshot::default(),
         }),
         SavedConnection::from_url("sqlite::memory:").unwrap(),
@@ -1319,4 +1323,102 @@ async fn saved_sql_follows_a_connection_to_its_new_url() {
     assert_eq!(editor_text(&a), "SELECT 'after'");
     assert_eq!(std::fs::read_dir(dir.join("data")).unwrap().count(), 1);
     std::fs::remove_dir_all(dir).unwrap();
+}
+fn type_text(a: &mut App, text: &str) {
+    for c in text.chars() {
+        press(a, KeyCode::Char(c));
+    }
+}
+#[tokio::test]
+async fn suggestions_open_while_typing_and_only_tab_accepts() {
+    let mut a = sqlite_app(
+        "CREATE TABLE customers(id INTEGER, full_name TEXT, \"group\" TEXT);
+         CREATE VIEW broken AS SELECT * FROM customers; CREATE TABLE other(z);
+         CREATE VIEW gone AS SELECT * FROM other; DROP TABLE other;",
+    )
+    .await;
+    a.focus = Focus::Editor;
+    a.editor = editor("");
+    type_text(&mut a, "SELECT c");
+    assert!(a.completion.is_none());
+    a.editor = editor("");
+    type_text(&mut a, "select * from cu");
+    for (width, height) in [(55, 26), (120, 40)] {
+        let shown = screen(&mut a, width, height);
+        assert!(shown.contains("› customers"), "{shown}");
+        assert!(shown.contains("Tab accept · Esc close"), "{shown}");
+    }
+    press(&mut a, KeyCode::Tab);
+    assert_eq!(editor_text(&a), "select * from customers");
+    assert_eq!(a.focus, Focus::Editor);
+    assert!(a.completion.is_none());
+
+    // The alias offers columns, and a reserved name is quoted.
+    type_text(&mut a, " c where c.");
+    assert!(screen(&mut a, 120, 40).contains("full_name"));
+    press(&mut a, KeyCode::Down);
+    press(&mut a, KeyCode::Down);
+    press(&mut a, KeyCode::Tab);
+    assert!(editor_text(&a).ends_with("c.\"group\""));
+
+    // Enter adds a line, Esc closes, and Tab then moves on as usual.
+    type_text(&mut a, " an");
+    assert!(a.completion.is_some());
+    press(&mut a, KeyCode::Enter);
+    assert!(a.completion.is_none());
+    assert!(editor_text(&a).ends_with(" an\n"));
+    type_text(&mut a, "or");
+    press(&mut a, KeyCode::Esc);
+    assert!(a.completion.is_none() && a.focus == Focus::Editor);
+    press(&mut a, KeyCode::Tab);
+    assert_eq!(a.focus, Focus::Results);
+
+    // Ctrl+Space opens it without typing, and a click accepts.
+    a.focus = Focus::Editor;
+    a.editor = editor("SELECT  FROM customers");
+    a.editor.move_cursor(CursorMove::Jump(0, 7));
+    a.key(ctrl(' '));
+    assert_eq!(editor_text(&a), "SELECT  FROM customers");
+    let shown = screen(&mut a, 120, 40);
+    let row = shown.lines().position(|l| l.contains("full_name")).unwrap();
+    let column = shown.lines().nth(row).unwrap().find("full_name").unwrap();
+    let column = shown.lines().nth(row).unwrap()[..column].chars().count();
+    a.mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: column as u16,
+        row: row as u16,
+        modifiers: M::NONE,
+    });
+    assert_eq!(editor_text(&a), "SELECT full_name FROM customers");
+}
+#[tokio::test]
+async fn sql_is_colored_without_hiding_the_cursor() {
+    let mut a = sqlite_app("CREATE TABLE t(a)").await;
+    a.focus = Focus::Editor;
+    a.editor = editor("SELECT t.order, 'é\n\tx' , 42 -- note");
+    let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(120, 40)).unwrap();
+    terminal.draw(|f| a.draw(f)).unwrap();
+    let area = a.panes[1];
+    let buffer = terminal.backend().buffer();
+    let color = |x: u16, y: u16| {
+        let cell = &buffer[(area.x + 1 + x, area.y + 1 + y)];
+        (cell.symbol().to_owned(), cell.fg)
+    };
+    let plain = color(7, 0);
+    assert_eq!(plain, ("t".into(), Color::Reset));
+    let keyword = color(0, 0).1;
+    assert_ne!(keyword, Color::Reset);
+    assert_eq!(color(5, 0), ("T".into(), keyword));
+    // A column after a dot is not a keyword.
+    assert_eq!(color(9, 0), ("o".into(), Color::Reset));
+    let string = color(16, 0).1;
+    assert_eq!(color(17, 0), ("é".into(), string));
+    // The tab moves the rest of the line to its fourth column.
+    assert_eq!(color(4, 1), ("x".into(), string));
+    assert_eq!(color(6, 1), (" ".into(), Color::Reset));
+    assert_eq!(color(9, 1).0, "4");
+    assert!(![Color::Reset, string, keyword].contains(&color(9, 1).1));
+    assert_eq!(color(12, 1), ("-".into(), ui::MUTED));
+    let cursor = &buffer[(area.x + 1 + 19, area.y + 2)];
+    assert!(cursor.modifier.contains(Modifier::REVERSED));
 }

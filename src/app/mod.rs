@@ -1,6 +1,7 @@
 //! The application shell: it routes input, runs database work, and lays out the screens.
 
 mod actions;
+mod assist;
 mod form;
 mod grid;
 mod picker;
@@ -13,6 +14,7 @@ mod tests;
 mod ui;
 
 use crate::{
+    complete::{self, Columns, Schema},
     connection::{History, SavedConnection},
     db::{Event, QueryResult, Summary, TableName},
     preview::{PAGE_SIZE, Page},
@@ -25,6 +27,7 @@ use crate::{
 };
 use actions::Action;
 use anyhow::Result;
+use assist::{Completion, Highlighter};
 use crossterm::event::{
     KeyCode, KeyEvent, KeyModifiers as M, MouseButton, MouseEvent, MouseEventKind,
 };
@@ -56,6 +59,7 @@ enum Message {
 struct Connected {
     session: Session,
     tables: Vec<TableName>,
+    columns: Columns,
     snapshot: BrowserSnapshot,
 }
 enum ConnectError {
@@ -152,6 +156,8 @@ pub struct App {
     data_folder: Option<PathBuf>,
     /// The files of this connection.
     storage: Storage,
+    highlighter: Highlighter,
+    completion: Option<Completion>,
     /// The editor text in its file, and when to look for changes next.
     saved_text: String,
     save_at: Option<Instant>,
@@ -159,6 +165,8 @@ pub struct App {
     unsaved: HashMap<String, String>,
     focus: Focus,
     tables: TableBrowser,
+    /// Suggested while typing.
+    columns: Columns,
     /// Present while connected to a Redis-compatible server, in place of `tables`.
     redis: Option<RedisPanel>,
     editor: TextArea<'static>,
@@ -197,6 +205,8 @@ impl App {
             connection: SavedConnection::default(),
             data_folder,
             storage: Storage::default(),
+            highlighter: Highlighter::default(),
+            completion: None,
             saved_text: String::new(),
             save_at: None,
             unsaved: HashMap::new(),
@@ -206,6 +216,7 @@ impl App {
             keyring: Keyring::Memory(Default::default()),
             focus: Focus::Editor,
             tables: TableBrowser::default(),
+            columns: Columns::default(),
             redis: None,
             editor: editor("SELECT 1 AS hello;"),
             results: Results::default(),
@@ -354,6 +365,7 @@ impl App {
             }
             Ok(Output::Tables {
                 tables,
+                columns,
                 summary,
                 snapshot,
             }) => match &mut self.redis {
@@ -363,6 +375,7 @@ impl App {
                 }
                 None => {
                     self.tables.set_tables(tables);
+                    self.columns = columns;
                     "Table list refreshed.".into()
                 }
             },
@@ -469,6 +482,8 @@ impl App {
         let kept = self.storage.load_editor();
         self.redis = redis.then(|| RedisPanel::new(connected.snapshot));
         self.tables = TableBrowser::new(if redis { vec![] } else { connected.tables });
+        self.columns = connected.columns;
+        self.completion = None;
         self.state = connected.session.state();
         self.dialect = connected.session.dialect();
         self.session = Some(Arc::new(Mutex::new(connected.session)));
@@ -672,13 +687,6 @@ impl App {
     }
     /// The parts of `text` to run, and whether that leaves some of it out.
     fn script(&self, text: &str, everything: bool) -> (Vec<Range<usize>>, bool) {
-        // Converts a row and character column to a byte offset.
-        let offset = |(row, column): (usize, usize)| {
-            let lines = self.editor.lines();
-            let before: usize = lines[..row].iter().map(|line| line.len() + 1).sum();
-            let in_line: usize = lines[row].chars().take(column).map(char::len_utf8).sum();
-            before + in_line
-        };
         let split = |part: Range<usize>| -> Vec<Range<usize>> {
             let start = part.start;
             let text = &text[part];
@@ -696,10 +704,9 @@ impl App {
         }
         let selection = self.editor.selection_range().filter(|(a, b)| a != b);
         let ranges = if let Some((from, to)) = selection {
-            split(offset(from)..offset(to))
+            split(self.editor_byte(from)..self.editor_byte(to))
         } else {
-            let cursor = self.editor.cursor();
-            let cursor = offset((cursor.0, cursor.1));
+            let cursor = self.cursor_byte();
             let current = if self.redis.is_some() {
                 let started = all.iter().rfind(|line| line.start <= cursor);
                 started.or(all.first()).cloned()
@@ -710,6 +717,17 @@ impl App {
         };
         let partial = ranges != all;
         (ranges, partial)
+    }
+    /// Converts a row and character column in the editor to a byte offset.
+    fn editor_byte(&self, (row, column): (usize, usize)) -> usize {
+        let lines = self.editor.lines();
+        let before: usize = lines[..row].iter().map(|line| line.len() + 1).sum();
+        let in_line: usize = lines[row].chars().take(column).map(char::len_utf8).sum();
+        before + in_line
+    }
+    fn cursor_byte(&self) -> usize {
+        let cursor = self.editor.cursor();
+        self.editor_byte((cursor.0, cursor.1))
     }
     /// Reloads the table list, or continues a Redis scan. `restart` starts that scan over.
     fn refresh(&mut self, restart: bool) {
@@ -1135,6 +1153,7 @@ impl App {
         }
     }
     pub fn paste(&mut self, value: &str) {
+        self.completion = None;
         let multiline = !self.connecting && self.popup.is_none() && self.search.is_none();
         if let Some(text) = self.active_text() {
             if multiline {
@@ -1186,8 +1205,75 @@ impl App {
     // --- Input ---
 
     pub fn key(&mut self, key: KeyEvent) {
-        self.route_key(key);
+        if !self.completion_key(key) {
+            self.route_key(key);
+            self.suggest(key);
+        }
         self.text_changed();
+    }
+    /// Handles a key for the open suggestion list. Other keys close or update it.
+    fn completion_key(&mut self, key: KeyEvent) -> bool {
+        let Some(completion) = &mut self.completion else {
+            return false;
+        };
+        match key.code {
+            _ if !key.modifiers.is_empty() => return false,
+            KeyCode::Tab => self.accept_suggestion(),
+            KeyCode::Esc => self.completion = None,
+            code => return completion.key(code),
+        }
+        true
+    }
+    /// Opens, updates, or closes the suggestion list after a key.
+    fn suggest(&mut self, key: KeyEvent) {
+        let open = self.completion.take();
+        let typing = self.focus == Focus::Editor
+            && self.redis.is_none()
+            && self.popup.is_none()
+            && self.search.is_none()
+            && self.help.is_none()
+            && !self.connecting;
+        let command = key.modifiers.intersects(M::CONTROL | M::ALT);
+        let forced = open.as_ref().is_some_and(|c| c.forced);
+        let forced = match key.code {
+            KeyCode::Char(' ') if key.modifiers == M::CONTROL => true,
+            KeyCode::Char(_) if !command => forced,
+            KeyCode::Backspace if open.is_some() => forced,
+            _ => return,
+        };
+        if !typing {
+            return;
+        }
+        let schema = Schema {
+            dialect: self.dialect,
+            tables: &self.tables.tables,
+            columns: &self.columns,
+        };
+        let text = self.editor.lines().join("\n");
+        let found = complete::suggest(&text, self.cursor_byte(), schema, forced);
+        if found.is_none() && forced && open.is_none() {
+            self.status = "No suggestions here.".into();
+        }
+        self.completion = found.map(|found| Completion::new(found, forced));
+    }
+    /// Replaces the word at the cursor with the selected suggestion.
+    fn accept_suggestion(&mut self) {
+        self.save_soon();
+        let Some(completion) = self.completion.take() else {
+            return;
+        };
+        let Some(suggestion) = completion.selected() else {
+            return;
+        };
+        let text = self.editor.lines().join("\n");
+        let range = &completion.found.range;
+        let before = text[range.start..self.cursor_byte()].chars().count();
+        self.editor.cancel_selection();
+        for _ in 0..before {
+            self.editor.move_cursor(CursorMove::Back);
+        }
+        self.editor.delete_str(text[range.clone()].chars().count());
+        self.editor.insert_str(&suggestion.text);
     }
     fn route_key(&mut self, key: KeyEvent) {
         if key.modifiers.contains(M::CONTROL)
@@ -1535,6 +1621,12 @@ impl App {
         }
     }
     fn workspace_mouse(&mut self, mouse: MouseEvent, point: Position) {
+        if let Some(completion) = &mut self.completion {
+            if mouse.kind == MouseEventKind::Down(MouseButton::Left) && completion.click(point) {
+                return self.accept_suggestion();
+            }
+            self.completion = None;
+        }
         let pane = self.panes.iter().position(|r| r.contains(point));
         let pane = pane.map(|i| Focus::ALL[i]);
         match mouse.kind {
@@ -1738,6 +1830,11 @@ impl App {
         };
         let focused = self.focus == Focus::Editor;
         field(frame, editor, &mut self.editor, title, focused);
+        let inner = editor.inner(Margin::new(1, 1));
+        if !is_redis {
+            self.highlighter
+                .paint(frame, inner, &self.editor, self.dialect);
+        }
         self.draw_results(frame, results);
         if self.connection.options.production {
             for pane in self.panes {
@@ -1746,6 +1843,14 @@ impl App {
         }
         self.draw_badges(frame, editor);
         self.draw_search(frame);
+        if let Some(completion) = &mut self.completion {
+            let (top, left) = self.editor.scroll_offset();
+            let cursor = self.editor.screen_cursor();
+            let x = cursor.col.saturating_sub(left as usize) as u16;
+            let y = cursor.row.saturating_sub(top as usize) as u16;
+            let cursor = Position::new(inner.x + x, inner.y + y);
+            completion.draw(frame, cursor, area);
+        }
     }
     /// Draws the search bar over the title of the searched panel.
     fn draw_search(&mut self, frame: &mut Frame) {
@@ -1877,9 +1982,11 @@ async fn open(
     let connect = async {
         let mut session = Session::connect(&url, saved.options.production).await?;
         let (tables, snapshot) = session.tables().await?;
+        let columns = session.columns(&tables).await;
         Ok(Connected {
             session,
             tables,
+            columns,
             snapshot,
         })
     };

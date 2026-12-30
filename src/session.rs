@@ -2,6 +2,7 @@
 //! transaction, and reconnect after the server goes away.
 
 use crate::{
+    complete::Columns,
     connection,
     db::{Database, Event, QueryResult, Sink, Summary, TableName},
     preview::{self, Page},
@@ -90,6 +91,7 @@ pub enum Output {
     Whole(QueryResult),
     Tables {
         tables: Vec<TableName>,
+        columns: Columns,
         summary: String,
         snapshot: BrowserSnapshot,
     },
@@ -224,6 +226,16 @@ impl Session {
         let tables = self.db.tables().await?;
         Ok((tables, self.db.redis_snapshot()))
     }
+    /// The columns to suggest. Everything else works without them, so an error is not reported.
+    pub async fn columns(&mut self, tables: &[TableName]) -> Columns {
+        match self.db.columns(tables).await {
+            Ok(columns) => columns,
+            Err(_) => {
+                self.track_transaction("", false).await;
+                Columns::default()
+            }
+        }
+    }
 
     /// Does one unit of work, honoring cancellation and reconnecting if the server is gone.
     pub async fn perform(&mut self, work: Work, mut signal: Signal, sink: Sink<'_>) -> Report {
@@ -317,8 +329,10 @@ impl Session {
                 if tables.is_err() {
                     self.track_transaction("", false).await;
                 }
+                let tables = tables?;
                 Ok(Output::Tables {
-                    tables: tables?,
+                    columns: self.columns(&tables).await,
+                    tables,
                     summary: self.db.browser_summary(),
                     snapshot: self.db.redis_snapshot(),
                 })

@@ -83,6 +83,7 @@ The workspace has a table browser, multiline SQL editor, results grid with schem
 | S in results | Sort by the selected column: ascending, descending, original order |
 | = in results | Keep only rows with the selected value |
 | N / P in results | Next / previous page of a table |
+| Ctrl+Space | Suggest tables, columns, and keywords; Tab accepts |
 | Ctrl+R | Search past queries: Enter adds one to the editor, Tab pins it, Delete removes it |
 | Ctrl+F | Find text in the editor; Enter and Up move between matches |
 | [ and ] in results | Previous / next result |
@@ -135,7 +136,11 @@ Opening a table shows 1,000 rows at a time, ordered by its primary key. Sorting,
 
 Results of your own SQL sort and filter only the rows that were loaded, and dbrust says that too.
 
-Columns fit their content up to 40 characters, or more when there is room, with horizontal scrolling. The selected cell appears on the result panel's bottom border. Enter opens a scrollable full-value viewer. Autocomplete, syntax highlighting, and export are not implemented yet.
+Columns fit their content up to 40 characters, or more when there is room, with horizontal scrolling. The selected cell appears on the result panel's bottom border. Enter opens a scrollable full-value viewer. Export is not implemented yet.
+
+### Suggestions
+
+Suggestions for tables, columns, and keywords open after two letters or a `.`, or with Ctrl+Space. Columns come from the tables in the current statement, and `alias.` lists the columns of that table. Tab or a click accepts, Up and Down choose, and Esc closes the list; Enter always adds a line. Names are quoted when the database needs it. The names are read when you connect; refresh the table list with F3 after changing the schema.
 
 ### Saved SQL
 
@@ -205,7 +210,7 @@ python3 scripts/smoke_tui.py
 
 The Python smoke test uses a real Unix pseudo-terminal, an isolated config directory, and SQLite in memory. It exercises connection entry, bracketed paste, multiline SQL execution, function keys, history creation, saved editor text, and clean exit.
 
-Seventeen server integration tests are explicitly ignored in the default run. Run them against dedicated test databases:
+Nineteen server integration tests are explicitly ignored in the default run. Run them against dedicated test databases:
 
 ```sh
 DBRUST_TEST_POSTGRES_URL='postgres://user:password@localhost/testdb' \
@@ -230,6 +235,7 @@ Planned work is listed in [docs/roadmap.md](docs/roadmap.md).
 - `src/app/mod.rs`: application shell: input routing, background work, and layout.
 - `src/app/form.rs`, `tables.rs`, `redis_panel.rs`, `grid.rs`, `results.rs`, `popups.rs`: connection form, table list, Redis screens, result grid, result tabs, and popups.
 - `src/app/actions.rs`, `picker.rs`: the action list and its searchable popup.
+- `src/app/assist.rs`: syntax colors and the suggestion list. `src/complete.rs` finds the suggestions.
 - `src/app/ui.rs`: colors and shared widgets. `src/app/tests.rs`: screen tests.
 - `src/connection.rs`: URL construction, credential removal, and history persistence.
 - `src/db.rs`: native database connections, schema listing, query streaming, value rendering, and integration tests.

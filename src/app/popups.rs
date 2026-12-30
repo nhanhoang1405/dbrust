@@ -189,6 +189,7 @@ pub const HELP: &[HelpSection] = &[
         "Editor",
         &[
             ("Ctrl+A / Z / Y", "Select all / undo / redo"),
+            ("Ctrl+Space", "Suggest names; Tab accepts"),
             ("Ctrl+F", "Find; Enter next, ↑ previous"),
             ("Ctrl+R", "Search past queries"),
             ("Enter", "New line"),
