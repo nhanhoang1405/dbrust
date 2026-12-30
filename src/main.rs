@@ -5,6 +5,7 @@ mod db;
 mod redis_browser;
 mod redis_db;
 mod schema;
+mod session;
 mod sql;
 
 use anyhow::Result;

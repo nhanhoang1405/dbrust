@@ -37,6 +37,10 @@ pub fn button(frame: &mut Frame, area: Rect, label: &str, active: bool) {
     );
 }
 /// Draws a text field, showing its cursor only while it has focus.
+/// Marks a connection state that can cause harm when overlooked.
+pub fn warning() -> Style {
+    Style::default().fg(Color::Black).bg(Color::Yellow).bold()
+}
 pub fn field(
     frame: &mut Frame,
     area: Rect,

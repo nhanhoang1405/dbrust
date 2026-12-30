@@ -2,7 +2,7 @@ use crate::sql::{self, Dialect};
 use anyhow::{Result, anyhow, bail};
 use futures_util::TryStreamExt;
 use sqlx::{Column, Connection, Either, Executor, Row, TypeInfo, ValueRef};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 pub const ROW_LIMIT: usize = 10_000;
 pub enum Database {
@@ -108,14 +108,51 @@ fn column_info<C: Column>(columns: &[C]) -> Vec<ColumnInfo> {
         })
         .collect()
 }
+/// Results of a running statement, sent as they arrive.
+#[derive(Debug)]
+pub enum Event {
+    /// A new result set starts, replacing the previous one.
+    Columns(Vec<ColumnInfo>),
+    Rows(Vec<Vec<Cell>>),
+    /// Rows received beyond the display limit so far.
+    Skipped(u64),
+}
+pub type Sink<'a> = &'a mut (dyn FnMut(Event) + Send);
+
+/// What one statement did, apart from the rows it returned.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Summary {
+    pub affected: u64,
+    pub elapsed_ms: u128,
+    pub statements: usize,
+}
+impl Summary {
+    pub fn add(&mut self, other: Self) {
+        self.affected += other.affected;
+        self.elapsed_ms += other.elapsed_ms;
+        self.statements += other.statements;
+    }
+}
+
 #[derive(Default, Debug)]
 pub struct QueryResult {
     pub columns: Vec<ColumnInfo>,
     pub rows: Vec<Vec<Cell>>,
-    pub affected: u64,
-    pub elapsed_ms: u128,
     pub truncated: bool,
-    pub statements: usize,
+    pub summary: Summary,
+}
+impl QueryResult {
+    pub fn apply(&mut self, event: Event) {
+        match event {
+            Event::Columns(columns) => {
+                self.columns = columns;
+                self.rows.clear();
+                self.truncated = false;
+            }
+            Event::Rows(rows) => self.rows.extend(rows),
+            Event::Skipped(_) => self.truncated = true,
+        }
+    }
 }
 
 // `raw_sql` uses each server's text protocol, so PostgreSQL and MySQL already send
@@ -173,59 +210,92 @@ fn sqlite_cell(row: &sqlx::sqlite::SqliteRow, i: usize) -> Result<Cell> {
         _ => Cell::hex(row.try_get_unchecked::<&[u8], _>(i)?),
     })
 }
-macro_rules! execute {
-    ($conn:expr, $sql:expr, $dialect:expr, $cell:path) => {{
-        let mut result = QueryResult::default();
+/// How long received rows may wait before they are shown.
+const FLUSH_EVERY: Duration = Duration::from_millis(50);
+const BATCH: usize = 500;
+
+macro_rules! run {
+    ($conn:expr, $sql:expr, $dialect:expr, $cell:path, $sink:expr) => {{
+        let sink: Sink<'_> = $sink;
+        let mut affected = 0;
+        let mut batch = vec![];
+        let (mut kept, mut skipped) = (0, 0);
+        let (mut new_set, mut any_columns) = (true, false);
+        let mut flush_at = tokio::time::Instant::now();
         let mut stream = sqlx::raw_sql($sql).fetch_many(&mut *$conn);
-        let mut new_set = true;
-        let mut last_was_empty = false;
-        while let Some(item) = stream.try_next().await? {
+        loop {
+            let waiting = !batch.is_empty() || (skipped > 0 && !new_set);
+            let item = if waiting {
+                match tokio::time::timeout_at(flush_at, stream.try_next()).await {
+                    Ok(item) => item?,
+                    Err(_) => {
+                        flush(sink, &mut batch, skipped);
+                        flush_at = tokio::time::Instant::now() + FLUSH_EVERY;
+                        continue;
+                    }
+                }
+            } else {
+                stream.try_next().await?
+            };
             match item {
-                Either::Left(done) => {
-                    result.affected += done.rows_affected();
-                    result.statements += 1;
-                    last_was_empty = new_set;
+                None => break,
+                Some(Either::Left(done)) => {
+                    affected += done.rows_affected();
+                    flush(sink, &mut batch, skipped);
                     new_set = true;
                 }
-                Either::Right(row) => {
+                Some(Either::Right(row)) => {
                     if new_set {
-                        result.columns = column_info(row.columns());
-                        result.rows.clear();
-                        result.truncated = false;
-                        new_set = false;
+                        sink(Event::Columns(column_info(row.columns())));
+                        (new_set, any_columns) = (false, true);
+                        (kept, skipped) = (0, 0);
+                        // Show the first rows of a set without delay.
+                        flush_at = tokio::time::Instant::now();
                     }
-                    if result.rows.len() < ROW_LIMIT {
+                    if kept < ROW_LIMIT {
+                        kept += 1;
                         let mut values = Vec::with_capacity(row.len());
                         for i in 0..row.len() {
                             values.push($cell(&row, i)?);
                         }
-                        result.rows.push(values);
+                        batch.push(values);
                     } else {
-                        result.truncated = true;
+                        skipped += 1;
+                    }
+                    // Checked here too, because a fast stream never lets the timeout fire.
+                    let now = tokio::time::Instant::now();
+                    if batch.len() >= BATCH || now >= flush_at {
+                        flush(sink, &mut batch, skipped);
+                        flush_at = now + FLUSH_EVERY;
                     }
                 }
             }
         }
+        flush(sink, &mut batch, skipped);
         drop(stream);
-        // A query without rows arrives like an UPDATE, so ask what the last statement
-        // returns. Otherwise an earlier result would be shown in its place.
-        if last_was_empty
-            && let Some(last) = sql::statements($sql, $dialect).pop()
-            && returns_rows(&$sql[last.clone()], $dialect)
-            && let Ok(description) = (&mut *$conn).describe(&$sql[last]).await
+        // A query without rows arrives like an UPDATE, so ask for its columns.
+        if !any_columns
+            && returns_rows($sql, $dialect)
+            && let Ok(description) = (&mut *$conn).describe($sql).await
             && !description.columns().is_empty()
         {
-            result.columns = column_info(description.columns());
-            result.rows.clear();
-            result.truncated = false;
+            sink(Event::Columns(column_info(description.columns())));
         }
-        result
+        affected
     }};
+}
+fn flush(sink: Sink<'_>, batch: &mut Vec<Vec<Cell>>, skipped: u64) {
+    if !batch.is_empty() {
+        sink(Event::Rows(std::mem::take(batch)));
+    }
+    if skipped > 0 {
+        sink(Event::Skipped(skipped));
+    }
 }
 /// Statements that are safe to describe after they ran. Describing never executes them.
 fn returns_rows(statement: &str, dialect: Dialect) -> bool {
     matches!(
-        sql::first_word(statement, dialect).as_str(),
+        sql::words(statement, dialect, 1).first().map_or("", |w| w),
         "SELECT" | "WITH" | "VALUES" | "TABLE" | "SHOW" | "PRAGMA"
     )
 }
@@ -255,22 +325,34 @@ impl Database {
             },
         )
     }
-    pub async fn execute(&mut self, sql: &str) -> Result<QueryResult> {
-        if sql.trim().is_empty() {
-            bail!("Write a query first");
-        }
-        if let Self::Redis(store) = self {
-            return store.execute(sql).await;
-        }
+    /// Runs one SQL statement and sends its rows to `sink` as they arrive.
+    pub async fn run(&mut self, statement: &str, sink: Sink<'_>) -> Result<Summary> {
         let start = Instant::now();
         let dialect = self.dialect();
-        let mut result = match self {
-            Self::Postgres(c) => execute!(c, sql, dialect, postgres_cell),
-            Self::Mysql(c) => execute!(c, sql, dialect, mysql_cell),
-            Self::Sqlite(c) => execute!(c, sql, dialect, sqlite_cell),
-            Self::Redis(_) => unreachable!(),
+        let affected = match self {
+            Self::Postgres(c) => run!(c, statement, dialect, postgres_cell, sink),
+            Self::Mysql(c) => run!(c, statement, dialect, mysql_cell, sink),
+            Self::Sqlite(c) => run!(c, statement, dialect, sqlite_cell, sink),
+            Self::Redis(_) => bail!("Redis runs commands, not SQL statements"),
         };
-        result.elapsed_ms = start.elapsed().as_millis();
+        Ok(Summary {
+            affected,
+            elapsed_ms: start.elapsed().as_millis(),
+            statements: 1,
+        })
+    }
+    /// Runs a whole script and collects its last result set.
+    pub async fn execute(&mut self, script: &str) -> Result<QueryResult> {
+        if let Self::Redis(store) = self {
+            return store.execute(script).await;
+        }
+        let mut result = QueryResult::default();
+        for range in sql::statements(script, self.dialect()) {
+            let summary = self
+                .run(&script[range], &mut |event| result.apply(event))
+                .await?;
+            result.summary.add(summary);
+        }
         Ok(result)
     }
     pub fn redis_snapshot(&self) -> crate::redis_browser::BrowserSnapshot {
@@ -303,14 +385,12 @@ impl Database {
     pub fn is_redis(&self) -> bool {
         matches!(self, Self::Redis(_))
     }
+    #[cfg(test)]
     pub async fn inspect(
         &mut self,
         table: &TableName,
         view: crate::schema::TableView,
     ) -> Result<QueryResult> {
-        if let Self::Redis(store) = self {
-            return store.inspect(&table.name).await;
-        }
         let sql = crate::schema::metadata_sql(self, table, view);
         self.execute(&sql).await
     }
@@ -378,7 +458,7 @@ mod tests {
         assert_eq!(r.rows[0][..3], ["42", "hello 🌍", "0x00ff"]);
         assert!(r.rows[0][3].is_null());
         assert_eq!(names(&r), ["id", "title", "data", "missing"]);
-        assert_eq!(r.statements, 3);
+        assert_eq!(r.summary.statements, 3);
         let tables = db.tables().await.unwrap();
         assert_eq!(tables[0].name, "a b");
         assert!(db.execute(&tables[0].preview_sql(false)).await.is_ok());

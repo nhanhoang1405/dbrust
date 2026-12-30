@@ -93,6 +93,7 @@ pub const HELP: &[HelpSection] = &[
         &[
             ("Tab / Shift+Tab", "Next / previous panel"),
             ("F5 / Ctrl+Enter", "Run the editor"),
+            ("Esc", "Cancel (twice: drop connection)"),
             ("F2", "Connections"),
             ("F3", "Refresh tables or scan keys"),
             ("Ctrl+C / Ctrl+V", "Copy / paste"),

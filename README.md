@@ -71,7 +71,7 @@ The workspace has a table browser, multiline SQL editor, results grid with schem
 | Ctrl+arrows / Alt+arrows | Scroll by 10 rows or display columns |
 | PageUp / PageDown | Scroll results by a page |
 | Home / End in results | First cell / last row |
-| Esc | Focus Browser; close full-value/filter popup; return from connection switching |
+| Esc | Cancel running work (again drops the connection); otherwise focus Browser, close a popup, or return from connection switching |
 | F2 | Open connection selection |
 | F3 | Refresh tables, or continue/rescan Redis keys |
 | F4 in Redis | Name/type/expiry filters and TTL bounds |
@@ -97,11 +97,15 @@ The terminal must forward mouse events to the application. Some terminal emulato
 
 ### Query behavior
 
-PostgreSQL, MySQL, and SQLite use native SQLx connections. A persistent connection preserves session state and explicit transactions. Queries run asynchronously while the UI remains responsive, with one database operation at a time. SQL is submitted as written, including writes and multiple statements; no confirmation is added. Earlier statements can succeed before a later statement fails. Use SQL transactions when you need atomic changes.
+PostgreSQL, MySQL, and SQLite use native SQLx connections. A persistent connection preserves session state and explicit transactions. Queries run asynchronously while the UI remains responsive, with one database operation at a time. SQL is submitted as written, including writes; no confirmation is added. A script runs one statement at a time and stops at the first error, so earlier statements stay applied. Wrap a script in `BEGIN` and `COMMIT` when you need atomic changes. While a transaction is open, or has failed and needs a `ROLLBACK`, a badge on the editor says so. For MySQL this follows the statements you run, so transactions started by `autocommit=0` are not shown.
 
-The grid retains up to 10,000 rows from the last query in the script, or shows its column headers when it has no rows. When the script ends with a statement that returns nothing, such as `INSERT` or `COMMIT`, the latest query result stays visible. A failed query replaces the grid with its error; Enter opens the full message. It drains the entire query stream so submitted statements complete, including statements after the display cap. Use SQL `LIMIT` to reduce server work and transfer volume. Multiple result sets are not individually selectable.
+The first rows appear while the rest of a result loads. Esc cancels the running statement: PostgreSQL and MySQL receive the request over a second connection, so a connection pooler that shares server connections between clients is not suitable. Rows that already arrived stay visible. If the server does not answer, a second Esc drops the connection and opens a new one. Redis commands cannot be interrupted, so Esc only stops waiting for them. Cancelling does not undo changes that were already committed.
 
-Columns have a fixed display width with horizontal scrolling. The selected cell appears on the result panel's bottom border. Enter opens a scrollable full-value viewer. Query cancellation, autocomplete, syntax highlighting, export, and saved query history are not implemented yet.
+When the server closes the connection, dbrust reconnects and tells you what was lost, such as an open transaction, temporary tables, and session settings. It never runs a statement again by itself. The password stays in memory while you are connected so that it can do this.
+
+The grid retains up to 10,000 rows from the last query in the script, or shows its column headers when it has no rows. When the script ends with a statement that returns nothing, such as `INSERT` or `COMMIT`, the latest query result stays visible. A failed query replaces the grid with its error; Enter opens the full message. After the display cap it keeps reading, and counting, rows so that the statement completes; press Esc to stop. Use SQL `LIMIT` to reduce server work and transfer volume. Multiple result sets are not individually selectable.
+
+Columns have a fixed display width with horizontal scrolling. The selected cell appears on the result panel's bottom border. Enter opens a scrollable full-value viewer. Autocomplete, syntax highlighting, export, and saved query history are not implemented yet.
 
 ### Values
 
@@ -163,7 +167,7 @@ python3 scripts/smoke_tui.py
 
 The Python smoke test uses a real Unix pseudo-terminal, an isolated config directory, and SQLite in memory. It exercises connection entry, bracketed paste, multiline SQL execution, function keys, history creation, and clean exit.
 
-Eight server integration tests are explicitly ignored in the default run. Run them against dedicated test databases:
+Eleven server integration tests are explicitly ignored in the default run. Run them against dedicated test databases:
 
 ```sh
 DBRUST_TEST_POSTGRES_URL='postgres://user:password@localhost/testdb' \
@@ -191,6 +195,7 @@ Planned work is listed in [docs/roadmap.md](docs/roadmap.md).
 - `src/connection.rs`: URL construction, credential removal, and history persistence.
 - `src/db.rs`: native database connections, schema listing, query streaming, value rendering, and integration tests.
 - `src/schema.rs`: driver-specific columns, indexes, foreign keys, and definitions.
+- `src/session.rs`: cancellation, reconnecting, and transaction state.
 - `src/sql.rs`: SQL tokenizer and statement splitter.
 - `src/redis_db.rs`: bounded SCAN browser, pipelined metadata, typed previews, Redis commands, and integration tests.
 - `src/redis_browser.rs`: key filters, TTL predicates, namespace grouping, and sorting.

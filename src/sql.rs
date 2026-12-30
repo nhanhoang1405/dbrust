@@ -99,13 +99,14 @@ pub fn statements(sql: &str, dialect: Dialect) -> Vec<Range<usize>> {
     out
 }
 
-/// The first word of a statement in upper case, such as `SELECT`.
-pub fn first_word(sql: &str, dialect: Dialect) -> String {
+/// The first `count` words of a statement in upper case, skipping comments.
+pub fn words(sql: &str, dialect: Dialect, count: usize) -> Vec<String> {
     tokens(sql, dialect)
         .iter()
-        .find(|t| t.kind == Kind::Word)
+        .filter(|t| t.kind == Kind::Word)
+        .take(count)
         .map(|t| sql[t.range.clone()].to_ascii_uppercase())
-        .unwrap_or_default()
+        .collect()
 }
 
 /// Tracks `BEGIN ... END` bodies, whose semicolons do not end the statement.
@@ -276,8 +277,11 @@ mod tests {
         }
     }
     #[test]
-    fn first_word_skips_comments() {
-        assert_eq!(first_word("/* x */ -- y\n select 1", Postgres), "SELECT");
-        assert_eq!(first_word("(SELECT 1)", Postgres), "SELECT");
+    fn words_skip_comments() {
+        assert_eq!(
+            words("/* x */ -- y\n (select a", Postgres, 5),
+            ["SELECT", "A"]
+        );
+        assert_eq!(words("commit and chain", Mysql, 2), ["COMMIT", "AND"]);
     }
 }

@@ -2,6 +2,8 @@
 
 use super::{form::Mode, *};
 use crate::db::{Cell, ColumnInfo};
+use std::time::Duration;
+
 fn redis(a: &mut App) -> &mut RedisPanel {
     a.redis.as_mut().expect("connected to Redis")
 }
@@ -212,13 +214,16 @@ async fn startup_query_preview_and_history_reconnect() {
     assert!(!b.connecting, "{}", b.status);
     std::fs::remove_file(path).unwrap();
 }
+async fn memory() -> Session {
+    Session::connect("sqlite::memory:").await.unwrap()
+}
 async fn sqlite_app(setup: &str) -> App {
-    let mut db = Database::connect("sqlite::memory:").await.unwrap();
-    db.execute(setup).await.unwrap();
+    let mut session = memory().await;
+    session.execute(setup).await.unwrap();
     let mut a = app();
     a.connecting = false;
-    a.tables = TableBrowser::new(db.tables().await.unwrap());
-    a.db = Some(Arc::new(Mutex::new(db)));
+    a.tables = TableBrowser::new(session.tables().await.unwrap().0);
+    a.session = Some(Arc::new(Mutex::new(session)));
     a
 }
 fn screen(a: &mut App, width: u16, height: u16) -> String {
@@ -302,7 +307,7 @@ fn every_help_line_can_be_reached() {
 }
 async fn wait_for_work(a: &mut App) {
     tokio::time::timeout(Duration::from_secs(5), async {
-        while a.busy {
+        while a.busy() {
             tokio::time::sleep(Duration::from_millis(5)).await;
             a.poll();
         }
@@ -313,10 +318,9 @@ async fn wait_for_work(a: &mut App) {
 #[tokio::test]
 async fn schema_tabs_mouse_clicks_and_editor_do_not_conflict() {
     let mut a = app();
-    a.db = Some(Arc::new(Mutex::new(
-        Database::connect("sqlite::memory:").await.unwrap(),
-    )));
-    a.db.as_ref()
+    a.session = Some(Arc::new(Mutex::new(memory().await)));
+    a.session
+        .as_ref()
         .unwrap()
         .lock()
         .await
@@ -430,7 +434,8 @@ async fn redis_app_connect_filter_inspect_and_history() {
     );
     let history = History::load_from(path.clone()).unwrap();
     assert_eq!(history.entries.len(), 1);
-    a.db.as_ref()
+    a.session
+        .as_ref()
         .unwrap()
         .lock()
         .await
@@ -587,9 +592,7 @@ fn editor_selection_is_copied_and_paste_is_undoable() {
 async fn sql_clipboard_copies_real_results_and_executes_pasted_query() {
     let mut a = app();
     a.connecting = false;
-    a.db = Some(Arc::new(Mutex::new(
-        Database::connect("sqlite::memory:").await.unwrap(),
-    )));
+    a.session = Some(Arc::new(Mutex::new(memory().await)));
     a.editor = input("SELECT 'SELECT 42 AS answer;' AS query_text;", false);
     a.run_query();
     wait_for_work(&mut a).await;
@@ -630,9 +633,12 @@ async fn switching_from_redis_to_sql_clears_inspector_but_preserves_clipboard() 
     });
     assert_eq!(a.result_text().unwrap(), "old");
     a.clipboard.copy("SELECT 7;".into());
-    let db = Database::connect("sqlite::memory:").await.unwrap();
     a.tx.send(Message::Connected(
-        Ok((db, vec![])),
+        Ok(Connected {
+            session: memory().await,
+            tables: vec![],
+            snapshot: BrowserSnapshot::default(),
+        }),
         SavedConnection::from_url("sqlite::memory:").unwrap(),
     ))
     .unwrap();
@@ -640,4 +646,51 @@ async fn switching_from_redis_to_sql_clears_inspector_but_preserves_clipboard() 
     assert!(a.redis.is_none());
     assert_eq!(a.result_text(), None);
     assert_eq!(a.clipboard.paste().unwrap(), "SELECT 7;");
+}
+#[tokio::test]
+async fn escape_cancels_a_query_and_keeps_the_rows_already_shown() {
+    let mut a = sqlite_app("CREATE TABLE t(a)").await;
+    a.editor = input(
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n) SELECT i FROM n",
+        false,
+    );
+    press(&mut a, KeyCode::F(5));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while a.grid.result.rows.is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            a.poll();
+        }
+    })
+    .await
+    .unwrap();
+    assert!(a.busy());
+    assert!(screen(&mut a, 120, 40).contains("Esc Stop"));
+    // The editor stays usable, and Esc does not move the focus while cancelling.
+    a.editor = input("SELECT 5", false);
+    press(&mut a, KeyCode::Esc);
+    assert_eq!(a.focus, Focus::Editor);
+    wait_for_work(&mut a).await;
+    assert!(
+        a.status.starts_with("Cancelled. Showing the"),
+        "{}",
+        a.status
+    );
+    assert!(!a.grid.result.rows.is_empty());
+    assert!(a.grid.result.truncated);
+    press(&mut a, KeyCode::F(5));
+    wait_for_work(&mut a).await;
+    assert_eq!(a.grid.result.rows[0][0], "5");
+}
+#[tokio::test]
+async fn an_open_transaction_is_always_visible() {
+    let mut a = sqlite_app("CREATE TABLE t(a)").await;
+    for (sql, visible) in [("BEGIN", true), ("SELECT 1", true), ("COMMIT", false)] {
+        a.editor = input(sql, false);
+        press(&mut a, KeyCode::F(5));
+        wait_for_work(&mut a).await;
+        for (w, h) in [(120, 40), (55, 26)] {
+            let shown = screen(&mut a, w, h).contains("TRANSACTION OPEN");
+            assert_eq!(shown, visible, "{sql} at {w}x{h}");
+        }
+    }
 }

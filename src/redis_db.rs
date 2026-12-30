@@ -21,7 +21,7 @@ pub struct RedisStore {
     total: Option<usize>,
 }
 impl RedisStore {
-    pub async fn connect(raw: &str) -> Result<Self> {
+    async fn open(raw: &str) -> Result<MultiplexedConnection> {
         let url = if let Some(rest) = raw
             .strip_prefix("valkey://")
             .or_else(|| raw.strip_prefix("keydb://"))
@@ -34,6 +34,15 @@ impl RedisStore {
         let mut connection = client.get_multiplexed_async_connection().await?;
         connection.set_response_timeout(Duration::from_secs(15));
         let _: String = redis::cmd("PING").query_async(&mut connection).await?;
+        Ok(connection)
+    }
+    /// Replaces a dropped connection and keeps the scanned keys.
+    pub async fn reconnect(&mut self, raw: &str) -> Result<()> {
+        self.connection = Self::open(raw).await?;
+        Ok(())
+    }
+    pub async fn connect(raw: &str) -> Result<Self> {
+        let connection = Self::open(raw).await?;
         Ok(Self {
             connection,
             keys: BTreeMap::new(),
@@ -217,7 +226,7 @@ impl RedisStore {
             let mut cmd = redis::cmd(&args[0]);
             cmd.arg(&args[1..]);
             let value: Value = cmd.query_async(&mut self.connection).await?;
-            result.statements += 1;
+            result.summary.statements += 1;
             if result.rows.len() < crate::db::ROW_LIMIT {
                 result.rows.push(vec![
                     args[0].to_ascii_uppercase().into(),
@@ -227,7 +236,7 @@ impl RedisStore {
                 result.truncated = true;
             }
         }
-        result.elapsed_ms = start.elapsed().as_millis();
+        result.summary.elapsed_ms = start.elapsed().as_millis();
         Ok(result)
     }
     pub async fn inspect(&mut self, label: &str) -> Result<QueryResult> {
@@ -388,7 +397,7 @@ impl RedisStore {
                 "Module type: inspect using commands in the editor".into(),
             ]),
         }
-        result.elapsed_ms = start.elapsed().as_millis();
+        result.summary.elapsed_ms = start.elapsed().as_millis();
         Ok(result)
     }
 }

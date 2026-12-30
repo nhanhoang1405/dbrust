@@ -11,11 +11,12 @@ mod ui;
 
 use crate::{
     connection::{History, SavedConnection},
-    db::{Database, QueryResult, TableName},
+    db::{Event, QueryResult, TableName},
     redis_browser::{BrowserEntry, BrowserSnapshot, KeyFilter},
     schema::TableView,
+    session::{self, Cancel, Output, Report, Session, Transaction, Work},
 };
-use anyhow::Result;
+use anyhow::{Result, anyhow};
 use crossterm::event::{
     KeyCode, KeyEvent, KeyModifiers as M, MouseButton, MouseEvent, MouseEventKind,
 };
@@ -25,17 +26,34 @@ use popups::{Help, Viewer};
 use ratatui::{prelude::*, widgets::*};
 use ratatui_textarea::{CursorMove, TextArea};
 use redis_panel::{Control, FilterAction, FilterForm, RedisPanel};
-use std::{sync::Arc, time::Duration};
+use std::sync::Arc;
 use tables::TableBrowser;
 use tokio::sync::{Mutex, mpsc};
 use ui::{ACCENT, button, centered, click_text, field, input, muted, panel, selected_text};
 
-type Db = Arc<Mutex<Database>>;
-
 enum Message {
-    Connected(Result<(Database, Vec<TableName>)>, SavedConnection),
-    Queried(Result<QueryResult>),
-    Tables(Result<(Vec<TableName>, String, BrowserSnapshot)>),
+    Connected(Result<Connected>, SavedConnection),
+    Event(Event),
+    Finished(Report),
+}
+struct Connected {
+    session: Session,
+    tables: Vec<TableName>,
+    snapshot: BrowserSnapshot,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Task {
+    Connect,
+    /// Fills the results panel.
+    Query,
+    Tables,
+}
+/// The one piece of background work that can run at a time.
+struct Job {
+    task: Task,
+    cancel: Cancel,
+    /// A result set has started to arrive.
+    received: bool,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Focus {
@@ -61,7 +79,8 @@ pub struct App {
     form: ConnectionForm,
     /// The connection screen is open.
     connecting: bool,
-    db: Option<Db>,
+    session: Option<Arc<Mutex<Session>>>,
+    transaction: Transaction,
     label: String,
     focus: Focus,
     tables: TableBrowser,
@@ -75,7 +94,7 @@ pub struct App {
     /// Opens above any other popup.
     help: Option<Help>,
     status: String,
-    busy: bool,
+    job: Option<Job>,
     quit: bool,
     tx: mpsc::UnboundedSender<Message>,
     rx: mpsc::UnboundedReceiver<Message>,
@@ -94,7 +113,8 @@ impl App {
             clipboard: crate::clipboard::TextClipboard::default(),
             form,
             connecting: true,
-            db: None,
+            session: None,
+            transaction: Transaction::None,
             label: String::new(),
             focus: Focus::Editor,
             tables: TableBrowser::default(),
@@ -105,7 +125,7 @@ impl App {
             popup: None,
             help: None,
             status,
-            busy: false,
+            job: None,
             quit: false,
             tx,
             rx,
@@ -117,7 +137,7 @@ impl App {
         self.quit
     }
     pub fn busy(&self) -> bool {
-        self.busy
+        self.job.is_some()
     }
 
     // --- Background work ---
@@ -127,37 +147,126 @@ impl App {
         let mut changed = false;
         while let Ok(message) = self.rx.try_recv() {
             changed = true;
-            self.busy = false;
             match message {
-                Message::Connected(Ok((db, tables)), saved) => self.connected(db, tables, saved),
-                Message::Connected(Err(e), _) => self.status = format!("Connection failed: {e}"),
-                Message::Queried(Ok(result)) => self.show_result(result),
-                Message::Queried(Err(e)) => {
-                    self.grid.fail(e.to_string());
-                    self.status = "Query failed. Earlier statements may have executed.".into();
-                }
-                Message::Tables(Ok((tables, summary, snapshot))) => {
-                    if let Some(redis) = &mut self.redis {
-                        redis.set_snapshot(snapshot);
-                        self.status = summary;
-                    } else {
-                        self.tables.set_tables(tables);
-                        self.status = "Table list refreshed.".into();
+                Message::Connected(outcome, saved) => {
+                    self.job = None;
+                    match outcome {
+                        Ok(connected) => self.connected(connected, saved),
+                        Err(e) => {
+                            self.status = format!("Connection failed: {}", session::error_text(&e));
+                        }
                     }
                 }
-                Message::Tables(Err(e)) => self.status = format!("Cannot list tables: {e}"),
+                Message::Event(event) => self.receive(event),
+                Message::Finished(report) => self.finished(report),
             }
         }
         changed
     }
-    fn connected(&mut self, db: Database, tables: Vec<TableName>, saved: SavedConnection) {
-        let redis = db.is_redis();
+    /// Shows part of a result while the rest is still loading.
+    fn receive(&mut self, event: Event) {
+        let skipped = match event {
+            Event::Columns(columns) => {
+                self.grid.show(QueryResult {
+                    columns,
+                    ..Default::default()
+                });
+                if let Some(job) = &mut self.job {
+                    job.received = true;
+                }
+                return;
+            }
+            Event::Skipped(n) => n,
+            Event::Rows(_) => 0,
+        };
+        self.grid.result.apply(event);
+        let rows = self.grid.result.rows.len() as u64 + skipped;
+        self.running(&format!("Received {rows} rows…"));
+    }
+    fn running(&mut self, what: &str) {
+        self.status = format!("{what} Esc cancels.");
+    }
+    fn finished(&mut self, report: Report) {
+        let Some(job) = self.job.take() else {
+            return;
+        };
+        self.transaction = report.transaction;
+        let status = match report.outcome {
+            Ok(Output::Done(summary)) => {
+                if !job.received {
+                    self.grid.clear();
+                }
+                self.grid.result.summary = summary;
+                self.summary()
+            }
+            Ok(Output::Whole(result)) => {
+                self.show_result(result);
+                self.summary()
+            }
+            Ok(Output::Tables {
+                tables,
+                summary,
+                snapshot,
+            }) => match &mut self.redis {
+                Some(redis) => {
+                    redis.set_snapshot(snapshot);
+                    summary
+                }
+                None => {
+                    self.tables.set_tables(tables);
+                    "Table list refreshed.".into()
+                }
+            },
+            Err(_) if report.cancelled && job.received => {
+                self.grid.result.truncated = true;
+                format!(
+                    "Cancelled. Showing the {} rows received before that.",
+                    self.grid.result.rows.len()
+                )
+            }
+            Err(_) if report.cancelled => {
+                if job.task == Task::Query {
+                    self.grid.fail("Cancelled before any rows arrived.".into());
+                }
+                "Cancelled.".into()
+            }
+            Err(e) if job.task == Task::Tables => {
+                format!("Cannot list tables: {}", session::error_text(&e))
+            }
+            Err(e) => {
+                self.grid.fail(session::error_text(&e));
+                "Query failed.".into()
+            }
+        };
+        self.status = match report.notice {
+            Some(notice) => format!("{notice} {status}"),
+            None => status,
+        };
+    }
+    fn summary(&self) -> String {
+        let result = &self.grid.result;
+        format!(
+            "{} rows · {} affected · {} ms · {} statement(s){}",
+            result.rows.len(),
+            result.summary.affected,
+            result.summary.elapsed_ms,
+            result.summary.statements,
+            if result.truncated {
+                " · preview limited"
+            } else {
+                ""
+            }
+        )
+    }
+    fn connected(&mut self, connected: Connected, saved: SavedConnection) {
+        let redis = connected.session.is_redis();
         if redis || self.redis.is_some() {
             self.editor = input(if redis { "PING" } else { "SELECT 1 AS hello;" }, false);
         }
-        self.redis = redis.then(|| RedisPanel::new(db.redis_snapshot()));
-        self.tables = TableBrowser::new(if redis { vec![] } else { tables });
-        self.db = Some(Arc::new(Mutex::new(db)));
+        self.redis = redis.then(|| RedisPanel::new(connected.snapshot));
+        self.tables = TableBrowser::new(if redis { vec![] } else { connected.tables });
+        self.session = Some(Arc::new(Mutex::new(connected.session)));
+        self.transaction = Transaction::None;
         self.grid = Grid {
             wide_last_column: redis,
             ..Default::default()
@@ -173,18 +282,6 @@ impl App {
         };
     }
     fn show_result(&mut self, mut result: QueryResult) {
-        self.status = format!(
-            "{} rows · {} affected · {} ms · {} statement(s){}",
-            result.rows.len(),
-            result.affected,
-            result.elapsed_ms,
-            result.statements,
-            if result.truncated {
-                " · preview limited"
-            } else {
-                ""
-            }
-        );
         if let Some(redis) = &mut self.redis {
             redis.clear_value();
             if !self.active_object.is_empty() {
@@ -194,7 +291,7 @@ impl App {
         self.grid.show(result);
     }
     fn connect(&mut self) -> Result<()> {
-        if self.busy {
+        if self.busy() {
             return Ok(());
         }
         let Some(raw) = self.form.url(&self.history)? else {
@@ -202,17 +299,28 @@ impl App {
             return Ok(());
         };
         let saved = SavedConnection::from_url(&raw)?;
-        self.busy = true;
-        self.status = "Connecting… (15 second timeout)".into();
+        let (cancel, mut signal) = session::cancellation();
+        self.job = Some(Job {
+            task: Task::Connect,
+            cancel,
+            received: false,
+        });
+        self.running("Connecting… (15 second timeout)");
         let tx = self.tx.clone();
         tokio::spawn(async move {
-            let outcome = tokio::time::timeout(Duration::from_secs(15), async {
-                let mut db = Database::connect(&raw).await?;
-                let tables = db.tables().await?;
-                Ok((db, tables))
-            })
-            .await
-            .unwrap_or_else(|_| Err(anyhow::anyhow!("Connection timed out")));
+            let open = async {
+                let mut session = Session::connect(&raw).await?;
+                let (tables, snapshot) = session.tables().await?;
+                Ok(Connected {
+                    session,
+                    tables,
+                    snapshot,
+                })
+            };
+            let outcome = tokio::select! {
+                outcome = open => outcome,
+                () = signal.raised() => Err(anyhow!("Cancelled")),
+            };
             let _ = tx.send(Message::Connected(outcome, saved));
         });
         Ok(())
@@ -222,60 +330,61 @@ impl App {
             self.status = e.to_string();
         }
     }
-    /// The database, when it is connected and nothing else is running.
-    fn idle_db(&self) -> Option<Db> {
-        if self.busy { None } else { self.db.clone() }
-    }
-    fn run_query(&mut self) {
-        let Some(db) = self.idle_db() else {
+    /// Starts database work in the background. Does nothing while other work is running.
+    fn start(&mut self, task: Task, work: Work, status: &str) {
+        if self.busy() {
+            return;
+        }
+        let Some(session) = self.session.clone() else {
             return;
         };
+        let (cancel, signal) = session::cancellation();
+        self.job = Some(Job {
+            task,
+            cancel,
+            received: false,
+        });
+        self.running(status);
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            let mut send = |event| {
+                let _ = tx.send(Message::Event(event));
+            };
+            let report = session.lock().await.perform(work, signal, &mut send).await;
+            let _ = tx.send(Message::Finished(report));
+        });
+    }
+    fn cancel(&mut self) {
+        if let Some(job) = &self.job {
+            self.status = match job.cancel.request() {
+                1 => "Cancelling… Esc again drops the connection.".into(),
+                _ => "Dropping the connection…".into(),
+            };
+        }
+    }
+    fn run_query(&mut self) {
+        if self.busy() {
+            return;
+        }
         self.tables.view = TableView::Records;
         self.active_object.clear();
         if let Some(redis) = &mut self.redis {
             redis.clear_value();
         }
-        let sql = self.editor.lines().join("\n");
-        self.busy = true;
-        self.status = "Executing… You can keep editing.".into();
-        let tx = self.tx.clone();
-        tokio::spawn(async move {
-            let result = db.lock().await.execute(&sql).await;
-            let _ = tx.send(Message::Queried(result));
-        });
+        let script = self.editor.lines().join("\n");
+        self.start(Task::Query, Work::Script(script), "Executing…");
     }
     /// Reloads the table list, or continues a Redis scan. `restart` starts that scan over.
     fn refresh(&mut self, restart: bool) {
-        let Some(db) = self.idle_db() else {
-            return;
+        let (filter, status) = match &self.redis {
+            Some(redis) => (redis.filter.clone(), "Scanning keys…"),
+            None => (KeyFilter::default(), "Refreshing tables…"),
         };
-        self.busy = true;
-        self.status = if self.redis.is_some() {
-            "Scanning keys…"
-        } else {
-            "Refreshing tables…"
-        }
-        .into();
-        let filter = match &self.redis {
-            Some(redis) => redis.filter.clone(),
-            None => KeyFilter::default(),
-        };
-        let tx = self.tx.clone();
-        tokio::spawn(async move {
-            let mut db = db.lock().await;
-            let result = match db.configure_redis(filter, restart) {
-                Ok(()) => db
-                    .tables()
-                    .await
-                    .map(|tables| (tables, db.browser_summary(), db.redis_snapshot())),
-                Err(e) => Err(e),
-            };
-            let _ = tx.send(Message::Tables(result));
-        });
+        self.start(Task::Tables, Work::Tables { filter, restart }, status);
     }
     /// Loads the selected table or key without touching the editor.
     fn preview(&mut self) {
-        if self.busy {
+        if self.busy() {
             return;
         }
         let (table, what) = if let Some(redis) = &mut self.redis {
@@ -301,22 +410,14 @@ impl App {
             self.status = "Select a table or key first.".into();
             return;
         };
-        let Some(db) = self.idle_db() else {
-            return;
-        };
         self.active_object = table.label();
-        self.busy = true;
-        self.status = format!("Loading {} · {what}…", self.active_object);
         self.grid.clear();
-        let tx = self.tx.clone();
+        let status = format!("Loading {} · {what}…", self.active_object);
         let view = self.tables.view;
-        tokio::spawn(async move {
-            let result = db.lock().await.inspect(&table, view).await;
-            let _ = tx.send(Message::Queried(result));
-        });
+        self.start(Task::Query, Work::Inspect(table, view), &status);
     }
     fn show_view(&mut self, view: TableView) {
-        if self.busy || self.redis.is_some() {
+        if self.busy() || self.redis.is_some() {
             return;
         }
         if self.tables.tables.is_empty() {
@@ -416,9 +517,13 @@ impl App {
                 self.help = None;
             }
         } else if self.connecting {
-            if !self.busy {
+            if self.busy() {
+                if key.code == KeyCode::Esc {
+                    self.cancel();
+                }
+            } else {
                 let saved = self.history.entries.len();
-                let action = self.form.key(key, saved, self.db.is_some());
+                let action = self.form.key(key, saved, self.session.is_some());
                 self.form_action(action);
             }
         } else if self.popup.is_some() {
@@ -510,7 +615,7 @@ impl App {
         }
     }
     fn set_redis_filter(&mut self, filter: KeyFilter) {
-        if self.busy {
+        if self.busy() {
             return;
         }
         self.popup = None;
@@ -520,11 +625,12 @@ impl App {
         }
     }
     fn redis_control(&mut self, control: Control) {
+        let busy = self.busy();
         let Some(redis) = &mut self.redis else {
             return;
         };
         match control {
-            Control::Filter(focus) if !self.busy => {
+            Control::Filter(focus) if !busy => {
                 self.popup = Some(Popup::Filters(Box::new(FilterForm::new(
                     &redis.filter,
                     focus,
@@ -571,7 +677,7 @@ impl App {
             }
         }
         match key.code {
-            KeyCode::F(2) if !self.busy => {
+            KeyCode::F(2) if !self.busy() => {
                 self.connecting = true;
                 self.status = "Choose another connection. Esc returns to the workspace.".into();
             }
@@ -582,11 +688,10 @@ impl App {
                 let back = key.code == KeyCode::BackTab || shift;
                 self.focus = self.focus.after(if back { 2 } else { 1 });
             }
+            KeyCode::Esc if self.busy() => self.cancel(),
             KeyCode::Esc => {
                 self.focus = Focus::Browser;
-                if !self.busy {
-                    self.status.clear();
-                }
+                self.status.clear();
             }
             KeyCode::Up | KeyCode::Down | KeyCode::Left | KeyCode::Right
                 if key.modifiers.intersects(M::SHIFT | M::CONTROL | M::ALT) =>
@@ -621,7 +726,7 @@ impl App {
             (KeyCode::Down, None) => self.tables.list.down(self.tables.tables.len()),
             (KeyCode::Enter, _) => {
                 self.preview();
-                if self.busy {
+                if self.busy() {
                     self.focus = Focus::Results;
                 }
             }
@@ -656,7 +761,7 @@ impl App {
         } else if self.connecting {
             if click && self.buttons[3].contains(point) {
                 self.help = Some(Help::default());
-            } else if !self.busy {
+            } else if !self.busy() {
                 let action = self.form.mouse(mouse, self.history.entries.len());
                 self.form_action(action);
             }
@@ -719,6 +824,9 @@ impl App {
             return;
         }
         if let Some(i) = self.buttons.iter().position(|r| r.contains(point)) {
+            if i == 0 && self.busy() {
+                return self.cancel();
+            }
             return self.key(KeyEvent::new(KeyCode::F([5, 2, 3, 1][i]), M::NONE));
         }
         let Some(pane) = pane else {
@@ -755,7 +863,7 @@ impl App {
             );
             return;
         }
-        let has_status = self.busy || !self.status.is_empty();
+        let has_status = self.busy() || !self.status.is_empty();
         let [main, status, footer] = Layout::vertical([
             Constraint::Min(1),
             Constraint::Length(if has_status { 2 } else { 0 }),
@@ -763,12 +871,12 @@ impl App {
         ])
         .areas(area);
         if self.connecting {
-            self.form.draw(frame, main, &self.history, self.busy);
+            self.form.draw(frame, main, &self.history, self.busy());
         } else {
             self.draw_workspace(frame, main);
         }
         if has_status {
-            let (mark, style) = if self.busy {
+            let (mark, style) = if self.busy() {
                 ("◌ ", Style::default().fg(ACCENT))
             } else {
                 ("", muted())
@@ -797,7 +905,8 @@ impl App {
         }
     }
     fn draw_footer(&mut self, frame: &mut Frame, area: Rect) {
-        let labels = ["F5 Run", "F2 Connections", "F3 Refresh", "F1 Help"];
+        let run = if self.busy() { "Esc Stop" } else { "F5 Run" };
+        let labels = [run, "F2 Connections", "F3 Refresh", "F1 Help"];
         let widths = std::array::from_fn::<_, 4, _>(|i| {
             if self.connecting && i < 3 {
                 Constraint::Length(0)
@@ -829,8 +938,10 @@ impl App {
             ]
         } else if shortcuts.width >= 26 {
             ["Ctrl+Enter run · Ctrl+Q", "Ctrl+C copy · Ctrl+V paste"]
-        } else {
+        } else if shortcuts.width >= 10 {
             ["Ctrl+Enter", "Ctrl+Q"]
+        } else {
+            ["Ctrl+Q", ""]
         };
         frame.render_widget(
             Paragraph::new(help_lines.map(Line::from).to_vec()).style(muted()),
@@ -868,7 +979,19 @@ impl App {
         };
         let focused = self.focus == Focus::Editor;
         field(frame, editor, &mut self.editor, title, focused);
+        self.draw_badges(frame, editor);
         self.draw_results(frame, results);
+    }
+    /// Draws connection states that must never go unnoticed on the editor's bottom border.
+    fn draw_badges(&self, frame: &mut Frame, editor: Rect) {
+        let badge = match self.transaction {
+            Transaction::None => return,
+            Transaction::Open => " TRANSACTION OPEN ",
+            Transaction::Failed => " TRANSACTION FAILED · ROLLBACK ",
+        };
+        let width = (badge.chars().count() as u16).min(editor.width.saturating_sub(2));
+        let area = Rect::new(editor.right() - 1 - width, editor.bottom() - 1, width, 1);
+        frame.render_widget(Paragraph::new(badge).style(ui::warning()), area);
     }
     fn draw_results(&mut self, frame: &mut Frame, area: Rect) {
         let shown = if self.active_object.is_empty() {
