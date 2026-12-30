@@ -1,8 +1,11 @@
-use crate::sql::{self, Dialect};
+use crate::sql::{self, Dialect, quote_name, quote_text};
 use anyhow::{Result, anyhow, bail};
 use futures_util::TryStreamExt;
 use sqlx::{Column, Connection, Either, Executor, Row, TypeInfo, ValueRef};
-use std::time::{Duration, Instant};
+use std::{
+    cmp::Ordering,
+    time::{Duration, Instant},
+};
 
 pub const ROW_LIMIT: usize = 10_000;
 pub enum Database {
@@ -11,7 +14,7 @@ pub enum Database {
     Sqlite(sqlx::SqliteConnection),
     Redis(Box<crate::redis_db::RedisStore>),
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TableName {
     pub schema: String,
     pub name: String,
@@ -24,15 +27,13 @@ impl TableName {
             format!("{}.{}", self.schema, self.name)
         }
     }
-    pub fn preview_sql(&self, mysql: bool) -> String {
-        let q = if mysql { '`' } else { '"' };
-        let quote = |s: &str| format!("{q}{}{q}", s.replace(q, &format!("{q}{q}")));
-        let name = if self.schema.is_empty() {
-            quote(&self.name)
+    pub fn quoted(&self, dialect: Dialect) -> String {
+        let name = quote_name(&self.name, dialect);
+        if self.schema.is_empty() {
+            name
         } else {
-            format!("{}.{}", quote(&self.schema), quote(&self.name))
-        };
-        format!("SELECT * FROM {name} LIMIT 1000;")
+            format!("{}.{name}", quote_name(&self.schema, dialect))
+        }
     }
 }
 /// One value as the server wrote it. `Null` stays distinct from the text "NULL".
@@ -40,6 +41,12 @@ impl TableName {
 pub enum Cell {
     Null,
     Text(String),
+    Number(String),
+    /// `true` or `false`.
+    Bool(String),
+    Json(String),
+    /// Hexadecimal digits after the server's own prefix, `0x` or `\\x`.
+    Binary(String),
 }
 impl Cell {
     pub fn is_null(&self) -> bool {
@@ -48,7 +55,40 @@ impl Cell {
     pub fn as_str(&self) -> &str {
         match self {
             Self::Null => "NULL",
-            Self::Text(text) => text,
+            Self::Text(text)
+            | Self::Number(text)
+            | Self::Bool(text)
+            | Self::Json(text)
+            | Self::Binary(text) => text,
+        }
+    }
+    /// The value as it can be written in a statement.
+    pub fn literal(&self, dialect: Dialect) -> String {
+        match self {
+            Self::Null => "NULL".into(),
+            Self::Bool(text) => text.clone(),
+            // Not every number has a plain notation, for example NaN.
+            Self::Number(text) if text.parse::<f64>().is_ok_and(f64::is_finite) => text.clone(),
+            Self::Binary(hex) if dialect == Dialect::Postgres => {
+                format!("{}::bytea", quote_text(hex, dialect))
+            }
+            Self::Binary(hex) => format!("x'{}'", &hex[2..]),
+            Self::Text(text) | Self::Number(text) | Self::Json(text) => quote_text(text, dialect),
+        }
+    }
+    /// Orders values for display: numbers by size, text without regard to case, NULL last.
+    pub fn compare(&self, other: &Self) -> Ordering {
+        let number = |text: &str| text.parse::<f64>().ok();
+        match (self, other) {
+            (Self::Null, _) | (_, Self::Null) => self.is_null().cmp(&other.is_null()),
+            (Self::Number(a), Self::Number(b)) => match (number(a), number(b)) {
+                (Some(x), Some(y)) => x.total_cmp(&y).then_with(|| compare_digits(a, b)),
+                _ => a.cmp(b),
+            },
+            _ => {
+                let (a, b) = (self.as_str(), other.as_str());
+                a.to_lowercase().cmp(&b.to_lowercase()).then(a.cmp(b))
+            }
         }
     }
     fn hex(bytes: &[u8]) -> Self {
@@ -58,7 +98,18 @@ impl Cell {
         for byte in bytes {
             let _ = write!(text, "{byte:02x}");
         }
-        Self::Text(text)
+        Self::Binary(text)
+    }
+}
+/// Orders integers that are equal once rounded to a float.
+fn compare_digits(a: &str, b: &str) -> Ordering {
+    let digits = |text: &str| text.trim_start_matches('-').to_owned();
+    let (x, y) = (digits(a), digits(b));
+    let order = x.len().cmp(&y.len()).then(x.cmp(&y));
+    if a.starts_with('-') {
+        order.reverse()
+    } else {
+        order
     }
 }
 impl std::fmt::Display for Cell {
@@ -79,7 +130,7 @@ impl From<&str> for Cell {
 /// Compares text only: a NULL never equals the string "NULL".
 impl PartialEq<&str> for Cell {
     fn eq(&self, other: &&str) -> bool {
-        matches!(self, Self::Text(text) if text == other)
+        !self.is_null() && self.as_str() == *other
     }
 }
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -165,11 +216,17 @@ fn postgres_cell(row: &sqlx::postgres::PgRow, i: usize) -> Result<Cell> {
     if value.is_null() {
         return Ok(Cell::Null);
     }
-    let boolean = value.type_info().name() == "BOOL";
+    let type_info = value.type_info();
     Ok(match value.as_str() {
-        Ok("t") if boolean => "true".into(),
-        Ok("f") if boolean => "false".into(),
-        Ok(text) => text.into(),
+        Ok(text) => match type_info.name() {
+            "BOOL" => Cell::Bool(if text == "t" { "true" } else { "false" }.into()),
+            "INT2" | "INT4" | "INT8" | "OID" | "FLOAT4" | "FLOAT8" | "NUMERIC" => {
+                Cell::Number(text.into())
+            }
+            "JSON" | "JSONB" => Cell::Json(text.into()),
+            "BYTEA" => Cell::Binary(text.into()),
+            _ => text.into(),
+        },
         // SQL_ASCII databases can return bytes that are not valid UTF-8.
         Err(_) => Cell::hex(value.as_bytes().map_err(|e| anyhow!(e))?),
     })
@@ -180,7 +237,8 @@ fn mysql_cell(row: &sqlx::mysql::MySqlRow, i: usize) -> Result<Cell> {
     }
     let type_name = row.column(i).type_info().name();
     if type_name == "BIT" {
-        return Ok(row.try_get_unchecked::<u64, _>(i)?.to_string().into());
+        let bits = row.try_get_unchecked::<u64, _>(i)?;
+        return Ok(Cell::Number(bits.to_string()));
     }
     let bytes = row.try_get_unchecked::<&[u8], _>(i)?;
     // The driver reports text with a `_bin` collation (including MariaDB JSON) as a
@@ -191,7 +249,22 @@ fn mysql_cell(row: &sqlx::mysql::MySqlRow, i: usize) -> Result<Cell> {
             .any(|c| c.is_control() && !matches!(c, '\t' | '\n' | '\r'))
     };
     let binary = type_name.ends_with("BINARY") || type_name.ends_with("BLOB");
+    let number = matches!(
+        type_name.trim_end_matches(" UNSIGNED"),
+        "BOOLEAN"
+            | "TINYINT"
+            | "SMALLINT"
+            | "MEDIUMINT"
+            | "INT"
+            | "BIGINT"
+            | "FLOAT"
+            | "DOUBLE"
+            | "DECIMAL"
+            | "YEAR"
+    );
     Ok(match std::str::from_utf8(bytes) {
+        Ok(text) if number => Cell::Number(text.into()),
+        Ok(text) if type_name == "JSON" => Cell::Json(text.into()),
         Ok(text) if type_name != "GEOMETRY" && (!binary || readable(text)) => text.into(),
         _ => Cell::hex(bytes),
     })
@@ -203,9 +276,9 @@ fn sqlite_cell(row: &sqlx::sqlite::SqliteRow, i: usize) -> Result<Cell> {
     }
     // SQLite types belong to values, not columns.
     Ok(match value.type_info().name() {
-        "INTEGER" => row.try_get_unchecked::<i64, _>(i)?.to_string().into(),
+        "INTEGER" => Cell::Number(row.try_get_unchecked::<i64, _>(i)?.to_string()),
         // Debug keeps the decimal point, so 1.0 is not mistaken for an integer.
-        "REAL" => format!("{:?}", row.try_get_unchecked::<f64, _>(i)?).into(),
+        "REAL" => Cell::Number(format!("{:?}", row.try_get_unchecked::<f64, _>(i)?)),
         "TEXT" => match row.try_get_unchecked::<&str, _>(i) {
             Ok(text) => text.into(),
             Err(_) => Cell::hex(row.try_get_unchecked::<&[u8], _>(i)?),
@@ -482,7 +555,8 @@ mod tests {
         assert_eq!(r.summary.statements, 3);
         let tables = db.tables().await.unwrap();
         assert_eq!(tables[0].name, "a b");
-        assert!(db.execute(&tables[0].preview_sql(false)).await.is_ok());
+        let page = crate::preview::Page::new(tables[0].clone());
+        assert!(db.execute(&page.sql(Dialect::Sqlite)).await.is_ok());
         assert!(db.execute("SELECT invalid FROM missing").await.is_err());
         assert!(db.execute("SELECT 1").await.is_ok());
     }
@@ -520,14 +594,8 @@ mod tests {
             schema: "a\"b".into(),
             name: "x`y".into(),
         };
-        assert_eq!(
-            t.preview_sql(false),
-            "SELECT * FROM \"a\"\"b\".\"x`y\" LIMIT 1000;"
-        );
-        assert_eq!(
-            t.preview_sql(true),
-            "SELECT * FROM `a\"b`.`x``y` LIMIT 1000;"
-        );
+        assert_eq!(t.quoted(Dialect::Postgres), "\"a\"\"b\".\"x`y\"");
+        assert_eq!(t.quoted(Dialect::Mysql), "`a\"b`.`x``y`");
     }
     #[tokio::test]
     async fn empty_select_preserves_column_headers() {

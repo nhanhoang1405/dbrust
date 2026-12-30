@@ -1,6 +1,7 @@
 //! Popups: the full-value viewer, confirmations, and the help.
 
 use super::ui::{ACCENT, centered, muted, panel, warning};
+use crate::{db::Cell, json};
 use crossterm::event::{KeyCode, KeyEvent, MouseEvent, MouseEventKind};
 use ratatui::{prelude::*, widgets::*};
 use unicode_width::UnicodeWidthStr;
@@ -45,15 +46,57 @@ impl Scroll {
     }
 }
 
-/// Shows one complete value with wrapping.
+/// Shows long text with wrapping.
 pub struct Viewer {
+    title: &'static str,
+    /// What Ctrl+C copies.
     pub text: String,
+    lines: Vec<Line<'static>>,
     scroll: Scroll,
 }
 impl Viewer {
     pub fn new(text: String) -> Self {
+        let lines = text.lines().map(|line| Line::from(line.to_owned()));
         Self {
+            title: " Full value · ↑↓ / wheel scroll · Enter/Esc close ",
+            lines: lines.collect(),
             text,
+            scroll: Scroll::default(),
+        }
+    }
+    /// Shows every value of a row below each other.
+    pub fn row(fields: &[(&str, &Cell)]) -> Self {
+        let names = fields.iter().map(|(name, _)| name.width());
+        let indent = names.max().unwrap_or(0).min(24);
+        let mut lines = vec![];
+        for (name, cell) in fields {
+            let title = Style::default().fg(ACCENT).bold();
+            let name = Span::styled(format!("{name:<indent$}  "), title);
+            let value = match cell {
+                Cell::Json(text) | Cell::Text(text) => {
+                    json::pretty(text).unwrap_or_else(|| text.clone())
+                }
+                _ => cell.to_string(),
+            };
+            let mut parts = value.lines().map(ToOwned::to_owned);
+            if value.lines().count() < 2 {
+                let style = if cell.is_null() {
+                    muted().italic()
+                } else {
+                    Style::default()
+                };
+                let value = parts.next().unwrap_or_default();
+                lines.push(Line::from(vec![name, Span::styled(value, style)]));
+            } else {
+                lines.push(name.into());
+                lines.extend(parts.map(|line| Line::from(format!("  {line}"))));
+            }
+        }
+        let text = lines.iter().map(Line::to_string).collect::<Vec<_>>();
+        Self {
+            title: " Row · ←→ other rows · ↑↓ scroll · Esc close ",
+            lines,
+            text: text.join("\n"),
             scroll: Scroll::default(),
         }
     }
@@ -66,21 +109,15 @@ impl Viewer {
     pub fn draw(&mut self, frame: &mut Frame, area: Rect) {
         let popup = centered(area, 90, area.height.saturating_sub(4));
         let width = popup.width.saturating_sub(2).max(1) as usize;
-        let lines = self
-            .text
-            .lines()
-            .map(|line| line.width().max(1).div_ceil(width))
-            .sum();
+        let height = |line: &Line| line.width().max(1).div_ceil(width);
+        let lines = self.lines.iter().map(height).sum();
         self.scroll.fit(lines, popup.height.saturating_sub(2));
         frame.render_widget(Clear, popup);
         frame.render_widget(
-            Paragraph::new(self.text.as_str())
+            Paragraph::new(self.lines.clone())
                 .wrap(Wrap { trim: false })
                 .scroll((self.scroll.y, 0))
-                .block(panel(
-                    " Full value · ↑↓ / wheel scroll · Enter/Esc close ",
-                    true,
-                )),
+                .block(panel(self.title, true)),
             popup,
         );
     }
@@ -162,7 +199,11 @@ pub const HELP: &[HelpSection] = &[
             ("Arrows, Home, End", "Select a cell"),
             ("Enter", "Open the full value or error"),
             ("PageUp / PageDown", "Scroll by a page"),
-            ("/", "Filter the loaded rows"),
+            ("Space", "Show the whole row"),
+            ("S", "Sort by the selected column"),
+            ("/", "Filter; SQL condition on tables"),
+            ("=", "Keep rows with this value"),
+            ("N / P", "Next / previous page of a table"),
             ("[ and ]", "Previous / next result"),
         ],
     ),

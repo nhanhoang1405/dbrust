@@ -1,4 +1,7 @@
-use crate::db::{Database, TableName};
+use crate::{
+    db::{Database, TableName},
+    preview::Page,
+};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum TableView {
@@ -34,7 +37,7 @@ pub fn metadata_sql(db: &Database, table: &TableName, view: TableView) -> String
     let name = literal(&table.name);
     let schema = literal(&table.schema);
     match (db, view) {
-        (_, TableView::Records) => table.preview_sql(matches!(db, Database::Mysql(_))),
+        (_, TableView::Records) => Page::new(table.clone()).sql(db.dialect()),
         (Database::Sqlite(_), TableView::Columns) => format!(
             "SELECT cid AS position, name, type, [notnull] AS not_null, dflt_value AS default_value, pk AS primary_key, hidden FROM pragma_table_xinfo({name})"
         ),

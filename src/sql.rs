@@ -119,6 +119,22 @@ pub fn statement_at(sql: &str, dialect: Dialect, cursor: usize) -> Option<Range<
     all.get(if introduced { next } else { current }).cloned()
 }
 
+pub fn quote_name(name: &str, dialect: Dialect) -> String {
+    let quote = if dialect == Dialect::Mysql { "`" } else { "\"" };
+    format!("{quote}{}{quote}", name.replace(quote, &quote.repeat(2)))
+}
+pub fn quote_text(text: &str, dialect: Dialect) -> String {
+    let quoted = text.replace('\'', "''");
+    match dialect {
+        Dialect::Mysql => format!("'{}'", quoted.replace('\\', "\\\\")),
+        // Correct for either value of standard_conforming_strings.
+        Dialect::Postgres if text.contains('\\') => {
+            format!("E'{}'", quoted.replace('\\', "\\\\"))
+        }
+        _ => format!("'{quoted}'"),
+    }
+}
+
 /// Whether an unquoted word, given in upper case, occurs anywhere in the statement.
 pub fn contains_word(sql: &str, dialect: Dialect, word: &str) -> bool {
     tokens(sql, dialect)

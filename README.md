@@ -77,7 +77,11 @@ The workspace has a table browser, multiline SQL editor, results grid with schem
 | Ctrl+P | Search and run every action, with its shortcut |
 | F5 / Ctrl+Enter | Run the selection, or the statement at the cursor, from any panel |
 | Shift+F5 | Run every statement in the editor |
-| / | Search the table or key list; in results, filter the loaded rows |
+| / | Search the table or key list; in results, type a condition for a table or filter the loaded rows |
+| Space in results | Show the whole row, with JSON indented; Left/Right show other rows |
+| S in results | Sort by the selected column: ascending, descending, original order |
+| = in results | Keep only rows with the selected value |
+| N / P in results | Next / previous page of a table |
 | Ctrl+F | Find text in the editor; Enter and Up move between matches |
 | [ and ] in results | Previous / next result |
 | Enter in results | Open the full cell value, with wrapping and scrolling |
@@ -106,6 +110,7 @@ Use Alt+arrows if your terminal intercepts Ctrl+arrows. Ctrl+Enter needs a termi
 - Click a table or Redis key to open its preview. Click the schema tabs to switch table views. The bottom-right footer shows the keyboard shortcuts inside the Run, Connections, Refresh, and Help buttons.
 - Scroll the panel under the pointer using the vertical wheel or horizontal wheel/trackpad events.
 - Shift+wheel scrolls horizontally; Ctrl/Alt+wheel scrolls faster.
+- Click a column header to sort by it.
 - Click or drag either result scrollbar to jump through rows or columns.
 
 The terminal must forward mouse events to the application. Some terminal emulators reserve modified wheel gestures for their own zoom or scrolling.
@@ -122,7 +127,13 @@ F5 runs one statement: the one that contains the cursor, or the one before it wh
 
 Each query in a script opens its own result tab, up to the last 20, with at most 10,000 rows each. An error opens in its own tab and shows the server's message, the line and column when the server reports them, and its hint; Enter opens it in full and Ctrl+C copies it. After the display cap it keeps reading, and counting, rows so that the statement completes; press Esc to stop. Use SQL `LIMIT` to reduce server work and transfer volume.
 
-Columns have a fixed display width with horizontal scrolling. The selected cell appears on the result panel's bottom border. Enter opens a scrollable full-value viewer. Autocomplete, syntax highlighting, export, and saved query history are not implemented yet.
+### Table rows
+
+Opening a table shows 1,000 rows at a time, ordered by its primary key. Sorting, conditions, and pages run on the server, so they cover the whole table. `/` opens the condition that follows `WHERE`, for example `status = 'paid' AND total > 100`, and Esc clears it. A table or view without a primary key has no fixed order, so its pages can overlap or miss rows; dbrust says so. E adds the query for the rows you see to the editor.
+
+Results of your own SQL sort and filter only the rows that were loaded, and dbrust says that too.
+
+Columns fit their content up to 40 characters, or more when there is room, with horizontal scrolling. The selected cell appears on the result panel's bottom border. Enter opens a scrollable full-value viewer. Autocomplete, syntax highlighting, export, and saved query history are not implemented yet.
 
 ### Values
 
@@ -184,7 +195,7 @@ python3 scripts/smoke_tui.py
 
 The Python smoke test uses a real Unix pseudo-terminal, an isolated config directory, and SQLite in memory. It exercises connection entry, bracketed paste, multiline SQL execution, function keys, history creation, and clean exit.
 
-Fifteen server integration tests are explicitly ignored in the default run. Run them against dedicated test databases:
+Seventeen server integration tests are explicitly ignored in the default run. Run them against dedicated test databases:
 
 ```sh
 DBRUST_TEST_POSTGRES_URL='postgres://user:password@localhost/testdb' \
@@ -212,6 +223,8 @@ Planned work is listed in [docs/roadmap.md](docs/roadmap.md).
 - `src/app/ui.rs`: colors and shared widgets. `src/app/tests.rs`: screen tests.
 - `src/connection.rs`: URL construction, credential removal, and history persistence.
 - `src/db.rs`: native database connections, schema listing, query streaming, value rendering, and integration tests.
+- `src/preview.rs`: pages of a table, with sorting and conditions.
+- `src/json.rs`: JSON indentation that keeps every value unchanged.
 - `src/schema.rs`: driver-specific columns, indexes, foreign keys, and definitions.
 - `src/session.rs`: cancellation, reconnecting, transaction state, and read-only access.
 - `src/secrets.rs`: passwords in the system keyring.

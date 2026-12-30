@@ -4,9 +4,15 @@ use super::ui::{ACCENT, ERROR, MUTED, muted, selected};
 use crate::db::{Cell, Event, QueryResult};
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::{prelude::*, widgets::*};
+use std::cmp::Ordering;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-pub const CELL_WIDTH: usize = 25;
+/// Columns grow to fit their content up to this width, and further if there is room to spare.
+const MAX_WIDTH: usize = 40;
+/// How much of a value is measured.
+const MEASURED: usize = 200;
+/// A wide last column scrolls sideways instead of being cut off.
+const WIDE: usize = 1024;
 
 #[derive(Default)]
 pub struct Grid {
@@ -15,8 +21,13 @@ pub struct Grid {
     pub result: QueryResult,
     /// Shows only loaded rows that contain this text.
     filter: String,
-    /// Indexes of the matching rows while a filter is set.
-    matches: Vec<usize>,
+    /// The column to sort loaded rows by, and whether the order is descending.
+    sort: Option<(usize, bool)>,
+    /// Indexes of the shown rows while a filter or sorting is set.
+    order: Vec<usize>,
+    /// The width each column needs, for the first `measured` rows.
+    needed: Vec<usize>,
+    measured: usize,
     /// Why the last query failed. Shown in place of its results.
     pub error: Option<String>,
     pub row: usize,
@@ -41,6 +52,9 @@ impl Grid {
         self.result = result;
         self.error = None;
         self.filter.clear();
+        self.sort = None;
+        self.measured = 0;
+        self.needed.clear();
         self.home();
     }
     pub fn fail(&mut self, error: String) {
@@ -50,7 +64,7 @@ impl Grid {
     /// Adds rows that arrived for the shown result.
     pub fn apply(&mut self, event: Event) {
         self.result.apply(event);
-        self.find_matches();
+        self.arrange();
     }
     pub fn filter(&self) -> &str {
         &self.filter
@@ -58,25 +72,56 @@ impl Grid {
     pub fn set_filter(&mut self, text: &str) {
         if text != self.filter {
             self.filter = text.into();
-            self.find_matches();
+            self.arrange();
             self.row = 0;
             self.y = 0;
         }
     }
-    fn find_matches(&mut self) {
-        self.matches.clear();
-        if self.filter.is_empty() {
+    /// Sorts the loaded rows by the selected column: ascending, descending, then not at all.
+    pub fn cycle_sort(&mut self) {
+        self.sort = match self.sort {
+            Some((column, false)) if column == self.col => Some((column, true)),
+            Some((column, true)) if column == self.col => None,
+            _ => Some((self.col, false)),
+        };
+        self.arrange();
+        self.row = 0;
+        self.y = 0;
+    }
+    pub fn is_sorted(&self) -> bool {
+        self.sort.is_some()
+    }
+    /// Works out which rows to show, and in which order.
+    fn arrange(&mut self) {
+        self.order.clear();
+        if self.filter.is_empty() && self.sort.is_none() {
             return;
         }
         let text = self.filter.to_lowercase();
-        let rows = self.result.rows.iter().enumerate();
-        self.matches = rows
-            .filter(|(_, row)| {
-                row.iter()
+        let rows = &self.result.rows;
+        self.order.extend((0..rows.len()).filter(|i| {
+            text.is_empty()
+                || rows[*i]
+                    .iter()
                     .any(|cell| cell.as_str().to_lowercase().contains(&text))
-            })
-            .map(|(i, _)| i)
-            .collect();
+        }));
+        if let Some((column, descending)) = self.sort {
+            self.order.sort_by(|a, b| {
+                let (Some(a), Some(b)) = (rows[*a].get(column), rows[*b].get(column)) else {
+                    return Ordering::Equal;
+                };
+                let order = a.compare(b);
+                // NULL stays at the end in both directions.
+                if descending && !a.is_null() && !b.is_null() {
+                    order.reverse()
+                } else {
+                    order
+                }
+            });
+        }
+    }
+    fn is_arranged(&self) -> bool {
+        !self.filter.is_empty() || self.sort.is_some()
     }
     /// Says that the filter only covers the rows that were loaded.
     pub fn filter_note(&self) -> Option<String> {
@@ -84,25 +129,25 @@ impl Grid {
             format!(
                 "“{}” in {} of {} loaded rows",
                 self.filter,
-                self.matches.len(),
+                self.len(),
                 self.result.rows.len()
             )
         })
     }
     /// The number of rows shown.
     pub fn len(&self) -> usize {
-        if self.filter.is_empty() {
-            self.result.rows.len()
+        if self.is_arranged() {
+            self.order.len()
         } else {
-            self.matches.len()
+            self.result.rows.len()
         }
     }
     /// The shown row at `i`.
     pub fn row(&self, i: usize) -> Option<&Vec<Cell>> {
-        let i = if self.filter.is_empty() {
-            i
+        let i = if self.is_arranged() {
+            *self.order.get(i)?
         } else {
-            *self.matches.get(i)?
+            i
         };
         self.result.rows.get(i)
     }
@@ -130,24 +175,43 @@ impl Grid {
             .sum::<usize>()
             .saturating_sub(self.area.width as usize)
     }
+    /// Measures rows that arrived since the last call.
+    fn measure(&mut self) {
+        let columns = &self.result.columns;
+        if self.needed.len() != columns.len() || self.measured > self.result.rows.len() {
+            self.measured = 0;
+            // Two more columns leave room for the sort arrow.
+            let names = columns.iter();
+            self.needed = names
+                .map(|c| text_width(&c.name, MEASURED) + 2 + 2)
+                .collect();
+        }
+        for row in &self.result.rows[self.measured..] {
+            let last = row.len().saturating_sub(1);
+            for (i, (needed, cell)) in self.needed.iter_mut().zip(row).enumerate() {
+                let limit = if self.wide_last_column && i == last {
+                    WIDE
+                } else {
+                    MEASURED
+                };
+                // One column separates values and one holds the border.
+                *needed = (*needed).max(text_width(cell.as_str(), limit) + 2);
+            }
+        }
+        self.measured = self.result.rows.len();
+    }
     fn widths(&self) -> Vec<usize> {
-        let mut widths = vec![CELL_WIDTH; self.result.columns.len()];
+        let mut widths: Vec<usize> = self.needed.iter().map(|w| *w.min(&MAX_WIDTH)).collect();
         if self.wide_last_column
-            && let Some(last) = widths.last_mut()
+            && let (Some(width), Some(needed)) = (widths.last_mut(), self.needed.last())
         {
-            let i = self.result.columns.len() - 1;
-            let content = self
-                .result
-                .rows
-                .iter()
-                .filter_map(|r| r.get(i))
-                .map(|v| v.as_str().width() + 2)
-                .max()
-                .unwrap_or(CELL_WIDTH)
-                .min(1024);
-            *last = content
-                .max((self.area.width as usize).saturating_sub(i * CELL_WIDTH))
-                .max(CELL_WIDTH);
+            *width = *needed;
+        }
+        let mut spare = (self.area.width as usize).saturating_sub(widths.iter().sum());
+        for (width, needed) in widths.iter_mut().zip(&self.needed) {
+            let more = spare.min(needed - *width);
+            *width += more;
+            spare -= more;
         }
         widths
     }
@@ -159,17 +223,34 @@ impl Grid {
         if self.row >= self.y + height {
             self.y = self.row + 1 - height;
         }
+        self.measure();
+        let widths = self.widths();
+        let left: usize = widths.iter().take(self.col).sum();
+        let right = left + widths.get(self.col).copied().unwrap_or(0);
         let width = self.area.width.max(1) as usize;
-        if self.col * CELL_WIDTH < self.x {
-            self.x = self.col * CELL_WIDTH;
+        if right > self.x + width {
+            self.x = right.saturating_sub(width);
         }
-        if (self.col + 1) * CELL_WIDTH > self.x + width {
-            self.x = ((self.col + 1) * CELL_WIDTH).saturating_sub(width);
-        }
-        self.x = self.x.min(self.max_x());
+        // The start of a value matters more than its end.
+        self.x = self.x.min(left).min(self.max_x());
         self.y = self.y.min(self.max_y());
     }
+    /// Selects another row, for the row view.
+    pub fn step_row(&mut self, forward: bool) {
+        self.row = if forward {
+            (self.row + 1).min(self.len().saturating_sub(1))
+        } else {
+            self.row.saturating_sub(1)
+        };
+        self.reveal();
+    }
+    /// Selects a column that may still be out of view.
+    pub fn select_column(&mut self, column: usize) {
+        self.col = column.min(self.result.columns.len().saturating_sub(1));
+        self.reveal();
+    }
     pub fn scroll(&mut self, dy: i16, dx: i16) {
+        self.measure();
         self.y = self.y.saturating_add_signed(dy as isize).min(self.max_y());
         self.x = self.x.saturating_add_signed(dx as isize).min(self.max_x());
     }
@@ -203,13 +284,28 @@ impl Grid {
         }
         true
     }
-    pub fn click(&mut self, point: Position) {
-        if self.area.contains(point) && point.y > self.area.y {
-            self.row =
-                (self.y + (point.y - self.area.y - 1) as usize).min(self.len().saturating_sub(1));
-            self.col = ((self.x + (point.x - self.area.x) as usize) / CELL_WIDTH)
-                .min(self.result.columns.len().saturating_sub(1));
+    /// Selects the clicked cell. Returns whether the header was clicked instead.
+    pub fn click(&mut self, point: Position) -> bool {
+        if !self.area.contains(point) || self.result.columns.is_empty() {
+            return false;
         }
+        let mut x = self.x + (point.x - self.area.x) as usize;
+        let widths = self.widths();
+        let clicked = widths.iter().position(|width| {
+            let inside = x < *width;
+            x = x.saturating_sub(*width);
+            inside
+        });
+        let Some(column) = clicked else {
+            return false;
+        };
+        self.col = column;
+        if point.y == self.area.y {
+            return true;
+        }
+        self.row =
+            (self.y + (point.y - self.area.y - 1) as usize).min(self.len().saturating_sub(1));
+        false
     }
     /// Names the selected cell. NULL is spelled out so it cannot be read as the text "NULL".
     pub fn title(&self) -> Option<String> {
@@ -226,8 +322,16 @@ impl Grid {
             format!(" Cell [{row}, {col}]{kind}: {value} ")
         })
     }
-    /// Draws the rows and scrollbars, or `hint` before the first query.
-    pub fn draw(&mut self, frame: &mut Frame, inner: Rect, hint: &str) {
+    /// Draws the rows and scrollbars, or `hint` before the first query. `sorted` names a column
+    /// that the server sorted by.
+    pub fn draw(
+        &mut self,
+        frame: &mut Frame,
+        inner: Rect,
+        hint: &str,
+        sorted: Option<&(String, bool)>,
+    ) {
+        self.measure();
         self.area = Rect::new(
             inner.x,
             inner.y,
@@ -268,7 +372,8 @@ impl Grid {
             frame.render_widget(Paragraph::new(hint), self.area);
         } else {
             frame.render_widget(
-                Paragraph::new(self.lines()).scroll((0, self.x.min(u16::MAX as usize) as u16)),
+                Paragraph::new(self.lines(sorted))
+                    .scroll((0, self.x.min(u16::MAX as usize) as u16)),
                 self.area,
             );
         }
@@ -298,12 +403,29 @@ impl Grid {
             );
         }
     }
-    fn lines(&self) -> Vec<Line<'static>> {
+    fn lines(&self, sorted: Option<&(String, bool)>) -> Vec<Line<'static>> {
         let widths = self.widths();
+        let arrow = |i: usize, name: &str| {
+            let descending = match (self.sort, sorted) {
+                (Some((column, descending)), _) => (column == i).then_some(descending),
+                (None, Some((column, descending))) => (column == name).then_some(*descending),
+                (None, None) => None,
+            };
+            match descending {
+                Some(true) => " ↓",
+                Some(false) => " ↑",
+                None => "",
+            }
+        };
         let header = self.result.columns.iter().enumerate().map(|(i, column)| {
             let color = if i == self.col { ACCENT } else { MUTED };
+            let arrow = arrow(i, &column.name);
+            // Keep the arrow when the name is cut off.
+            let room = widths[i].saturating_sub(2 + arrow.width());
+            let mut name = clip(&column.name, room);
+            name.push_str(arrow);
             Span::styled(
-                cell_text(&column.name, widths[i]),
+                cell_text(&name, widths[i]),
                 Style::default().fg(color).bold(),
             )
         });
@@ -341,21 +463,28 @@ impl Grid {
         }
     }
 }
+/// The display width of the first `limit` characters. Control characters show as spaces.
+fn text_width(value: &str, limit: usize) -> usize {
+    let chars = value.chars().take(limit);
+    chars.map(|c| c.width().unwrap_or(1)).sum()
+}
+/// Cuts a value to `width` display columns on one line.
+fn clip(value: &str, width: usize) -> String {
+    let mut used = 0;
+    value
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take_while(|c| {
+            used += c.width().unwrap_or(0);
+            used <= width
+        })
+        .collect()
+}
 /// Fits a value into a cell of `width` display columns, including its separator.
 fn cell_text(value: &str, width: usize) -> String {
     let width = width.max(2);
-    let mut out = String::new();
-    let mut used = 0;
-    for c in value.chars() {
-        let c = if c.is_control() { ' ' } else { c };
-        let w = c.width().unwrap_or(0);
-        if used + w > width - 2 {
-            break;
-        }
-        out.push(c);
-        used += w;
-    }
-    out.push_str(&" ".repeat(width - 1 - used));
+    let mut out = clip(value, width - 2);
+    out.push_str(&" ".repeat(width - 1 - out.width()));
     out.push('│');
     out
 }
@@ -365,7 +494,70 @@ mod tests {
     use super::*;
     #[test]
     fn unicode_cells_have_fixed_display_width() {
-        assert_eq!(cell_text("hello 世界 🌍", CELL_WIDTH).width(), CELL_WIDTH);
-        assert_eq!(cell_text("a\nb\t", CELL_WIDTH).width(), CELL_WIDTH);
+        assert_eq!(cell_text("hello 世界 🌍", 25).width(), 25);
+        assert_eq!(cell_text("hello 世界 🌍", 9).width(), 9);
+        assert_eq!(cell_text("a\nb\t", 25).width(), 25);
+    }
+    fn grid(rows: &[[Cell; 2]]) -> Grid {
+        let mut grid = Grid::default();
+        grid.show(QueryResult {
+            columns: vec!["id".into(), "note".into()],
+            rows: rows.iter().map(|row| row.to_vec()).collect(),
+            ..Default::default()
+        });
+        grid.area = Rect::new(0, 0, 60, 10);
+        grid.measure();
+        grid
+    }
+    fn number(text: &str) -> Cell {
+        Cell::Number(text.into())
+    }
+    #[test]
+    fn columns_fit_their_content_and_use_spare_room() {
+        let mut grid = grid(&[[number("1"), "x".repeat(300).as_str().into()]]);
+        assert_eq!(grid.widths(), [6, 54]);
+        grid.area.width = 20;
+        assert_eq!(grid.widths(), [6, MAX_WIDTH]);
+        grid.result.rows.push(vec![number("1234567"), Cell::Null]);
+        grid.measure();
+        assert_eq!(grid.widths(), [9, MAX_WIDTH]);
+        // Clicks find the column under the pointer after scrolling sideways.
+        grid.x = 5;
+        assert!(!grid.click(Position::new(3, 1)));
+        assert_eq!(grid.col, 0);
+        assert!(grid.click(Position::new(4, 0)));
+        assert_eq!(grid.col, 1);
+    }
+    #[test]
+    fn loaded_rows_sort_by_value_with_null_last() {
+        let mut grid = grid(&[
+            [number("10"), "b".into()],
+            [number("9"), "B".into()],
+            [Cell::Null, "a".into()],
+            [number("-1.5"), "c".into()],
+            [number("9007199254740993"), "d".into()],
+            [number("9007199254740992"), "e".into()],
+        ]);
+        let shown = |grid: &Grid, column: usize| -> String {
+            let rows = (0..grid.len()).map(|i| grid.row(i).unwrap()[column].to_string());
+            rows.collect::<Vec<_>>().join(" ")
+        };
+        grid.cycle_sort();
+        assert_eq!(
+            shown(&grid, 0),
+            "-1.5 9 10 9007199254740992 9007199254740993 NULL"
+        );
+        grid.cycle_sort();
+        assert_eq!(
+            shown(&grid, 0),
+            "9007199254740993 9007199254740992 10 9 -1.5 NULL"
+        );
+        // Sorting and filtering combine, and new rows join in.
+        grid.set_filter("9");
+        grid.apply(Event::Rows(vec![vec![number("99"), "z".into()]]));
+        assert_eq!(shown(&grid, 1), "d e z B");
+        grid.set_filter("");
+        grid.cycle_sort();
+        assert_eq!(shown(&grid, 1), "b B a c d e z");
     }
 }

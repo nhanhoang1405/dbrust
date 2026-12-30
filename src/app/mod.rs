@@ -15,6 +15,7 @@ mod ui;
 use crate::{
     connection::{History, SavedConnection},
     db::{Event, QueryResult, Summary, TableName},
+    preview::{PAGE_SIZE, Page},
     redis_browser::{BrowserEntry, BrowserSnapshot, KeyFilter},
     schema::TableView,
     secrets::Keyring,
@@ -98,6 +99,14 @@ struct Search {
     /// Where the editor's cursor was, so that a longer text can match earlier again.
     origin: (usize, usize),
 }
+/// The table whose rows are shown.
+struct OpenTable {
+    page: Page,
+    /// The selected column, which stays selected when the rows are loaded again.
+    column: usize,
+    /// Another page follows.
+    more: bool,
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Focus {
     Browser,
@@ -112,6 +121,7 @@ impl Focus {
 }
 enum Popup {
     Value(Viewer),
+    Row(Viewer),
     Filters(Box<FilterForm>),
     Actions(Box<Picker>, Vec<Action>),
     AllowWrites(Confirm),
@@ -135,6 +145,8 @@ pub struct App {
     results: Results,
     /// The table or key shown in the results panel.
     active_object: String,
+    /// Present while table rows are shown, which sort and filter on the server.
+    open_table: Option<OpenTable>,
     dialect: Dialect,
     search: Option<Search>,
     popup: Option<Popup>,
@@ -173,6 +185,7 @@ impl App {
             editor: input("SELECT 1 AS hello;", false),
             results: Results::default(),
             active_object: String::new(),
+            open_table: None,
             dialect: Dialect::Postgres,
             search: None,
             popup: None,
@@ -274,6 +287,9 @@ impl App {
                     ..Default::default()
                 });
                 self.results.push(grid);
+                if let Some(open) = &self.open_table {
+                    self.results.select_column(open.column);
+                }
                 return;
             }
             Event::Skipped(n) => n,
@@ -298,6 +314,7 @@ impl App {
                 }
                 format!("{}{}", job.part, self.summary(summary))
             }
+            Ok(Output::Page(summary, key)) => self.page_loaded(summary, key),
             Ok(Output::Whole(result)) => {
                 let summary = result.summary;
                 self.show_result(result);
@@ -361,6 +378,34 @@ impl App {
             None => status,
         };
     }
+    fn page_loaded(&mut self, summary: Summary, key: Vec<String>) -> String {
+        let rows = &mut self.results.result.rows;
+        let more = rows.len() > PAGE_SIZE;
+        rows.truncate(PAGE_SIZE);
+        let shown = rows.len();
+        let Some(open) = &mut self.open_table else {
+            return String::new();
+        };
+        open.page.key = Some(key);
+        open.more = more;
+        let first = open.page.number * PAGE_SIZE;
+        let mut status = if shown == 0 {
+            "No rows".into()
+        } else {
+            format!("Rows {}–{}", first + 1, first + shown)
+        };
+        if more {
+            status += " · N next page";
+        }
+        if open.page.number > 0 {
+            status += " · P previous page";
+        }
+        status += &format!(" · {} ms", summary.elapsed_ms);
+        if !open.page.is_stable() && (more || open.page.number > 0) {
+            status += " · No primary key, so pages can overlap or miss rows";
+        }
+        status
+    }
     fn summary(&self, summary: Summary) -> String {
         let rows = match self.results.tab_count() {
             0 | 1 => format!("{} rows", self.results.result.rows.len()),
@@ -391,6 +436,7 @@ impl App {
         self.results.reset(self.grid(""));
         self.search = None;
         self.active_object.clear();
+        self.open_table = None;
         self.popup = None;
         self.connecting = false;
         self.form = ConnectionForm::new(true); // Discard in-memory password input.
@@ -519,6 +565,7 @@ impl App {
         };
         self.tables.view = TableView::Records;
         self.active_object.clear();
+        self.open_table = None;
         if let Some(redis) = &mut self.redis {
             redis.clear_value();
         }
@@ -624,10 +671,107 @@ impl App {
             return;
         };
         self.active_object = table.label();
+        self.open_table = None;
         self.results.reset(self.grid(""));
+        if self.redis.is_none() && self.tables.view == TableView::Records {
+            self.open_table = Some(OpenTable {
+                page: Page::new(table),
+                column: 0,
+                more: false,
+            });
+            return self.load_page();
+        }
         let status = format!("Loading {} · {what}…", self.active_object);
         let view = self.tables.view;
         self.start(Task::Query, Work::Inspect(table, view), &status);
+    }
+    /// Loads the rows of the open table with its current page, sorting, and condition.
+    fn load_page(&mut self) {
+        if let Some(open) = &self.open_table {
+            let page = Box::new(open.page.clone());
+            let status = format!("Loading {}…", self.active_object);
+            self.start(Task::Query, Work::Page(page), &status);
+        }
+    }
+    /// Changes the open table's page and loads it.
+    fn change_page(&mut self, change: impl FnOnce(&mut OpenTable, &Results, Dialect)) {
+        if self.busy() {
+            return;
+        }
+        let Some(open) = &mut self.open_table else {
+            return;
+        };
+        open.column = self.results.col;
+        change(open, &self.results, self.dialect);
+        self.load_page();
+    }
+    fn turn_page(&mut self, forward: bool) {
+        let Some(open) = &self.open_table else {
+            self.status = "Only table rows have pages.".into();
+            return;
+        };
+        let number = open.page.number;
+        if forward && !open.more {
+            self.status = "This is the last page.".into();
+        } else if !forward && number == 0 {
+            self.status = "This is the first page.".into();
+        } else {
+            let number = if forward { number + 1 } else { number - 1 };
+            self.change_page(|open, _, _| open.page.number = number);
+        }
+    }
+    /// Sorts a table on the server, and other results among the loaded rows.
+    fn sort_column(&mut self) {
+        if self.open_table.is_none() {
+            self.results.cycle_sort();
+            self.status = if self.results.is_sorted() {
+                "Sorted the loaded rows only.".into()
+            } else {
+                "Rows are in their original order.".into()
+            };
+            return;
+        }
+        self.change_page(|open, results, _| {
+            if let Some(column) = results.result.columns.get(results.col) {
+                open.page.cycle_sort(&column.name);
+            }
+        });
+    }
+    /// Keeps only rows with the selected value.
+    fn match_cell(&mut self) {
+        let Some(cell) = self.results.selected().cloned() else {
+            self.status = "Select a value first.".into();
+            return;
+        };
+        if self.open_table.is_none() {
+            self.results.set_filter(cell.as_str());
+            return;
+        }
+        self.change_page(|open, results, dialect| {
+            if let Some(column) = results.result.columns.get(results.col) {
+                open.page.require(&column.name, &cell, dialect);
+            }
+        });
+    }
+    fn set_condition(&mut self, condition: &str) {
+        if let Some(open) = &mut self.open_table
+            && let Err(e) = open.page.set_condition(condition, self.dialect)
+        {
+            self.status = e.to_string();
+            return;
+        }
+        self.change_page(|_, _, _| {});
+    }
+    fn has_condition(&self) -> bool {
+        let open = self.open_table.as_ref();
+        open.is_some_and(|open| !open.page.condition.is_empty())
+    }
+    fn show_row(&mut self) {
+        let columns = self.results.result.columns.iter().map(|c| c.name.as_str());
+        if let Some(row) = self.results.row(self.results.row) {
+            let fields: Vec<_> = columns.zip(row).collect();
+            self.popup = Some(Popup::Row(Viewer::row(&fields)));
+        }
     }
     fn show_view(&mut self, view: TableView) {
         if self.busy() || self.redis.is_some() {
@@ -646,7 +790,11 @@ impl App {
             self.status = "Select a table first.".into();
             return;
         };
-        let query = table.preview_sql(self.connection.url.starts_with("mysql:"));
+        // Continue from the sorting and condition when the table is open.
+        let query = match &self.open_table {
+            Some(open) if open.page.table == *table => open.page.editable_sql(self.dialect),
+            _ => Page::new(table.clone()).editable_sql(self.dialect),
+        };
         self.editor.cancel_selection();
         self.editor.move_cursor(CursorMove::Bottom);
         self.editor.move_cursor(CursorMove::End);
@@ -685,6 +833,11 @@ impl App {
                 Action::View(TableView::ALL[c as usize - '1' as usize])
             }
             KeyCode::Char('/') if !typing => Action::Search,
+            KeyCode::Char(' ') if self.focus == Focus::Results => Action::ShowRow,
+            KeyCode::Char('s' | 'S') if self.focus == Focus::Results => Action::SortColumn,
+            KeyCode::Char('=') if self.focus == Focus::Results => Action::MatchCell,
+            KeyCode::Char('n' | 'N') if self.focus == Focus::Results => Action::NextPage,
+            KeyCode::Char('p' | 'P') if self.focus == Focus::Results => Action::PreviousPage,
             KeyCode::Char('[') if self.focus == Focus::Results => Action::PreviousResult,
             KeyCode::Char(']') if self.focus == Focus::Results => Action::NextResult,
             KeyCode::Char('e' | 'E') if self.focus == Focus::Browser && !redis => {
@@ -713,6 +866,11 @@ impl App {
             Action::View(view) => self.show_view(view),
             Action::NextView => self.show_view(self.tables.view_after(1)),
             Action::PreviousView => self.show_view(self.tables.view_after(4)),
+            Action::ShowRow => self.show_row(),
+            Action::SortColumn => self.sort_column(),
+            Action::MatchCell => self.match_cell(),
+            Action::NextPage => self.turn_page(true),
+            Action::PreviousPage => self.turn_page(false),
             Action::NextResult => self.results.step(true),
             Action::PreviousResult => self.results.step(false),
             Action::FilterKeys => self.redis_control(Control::Filter(0)),
@@ -727,9 +885,10 @@ impl App {
         }
     }
     fn start_search(&mut self, pane: Focus) {
-        let text = match pane {
-            Focus::Results => self.results.filter().to_owned(),
-            Focus::Browser | Focus::Editor => String::new(),
+        let text = match (pane, &self.open_table) {
+            (Focus::Results, Some(open)) => open.page.condition.clone(),
+            (Focus::Results, None) => self.results.filter().to_owned(),
+            (Focus::Browser | Focus::Editor, _) => String::new(),
         };
         let cursor = self.editor.cursor();
         let mut text = input(&text, false);
@@ -754,6 +913,8 @@ impl App {
         match (search.pane, &mut self.redis) {
             (Focus::Browser, Some(redis)) => redis.set_search(&text),
             (Focus::Browser, None) => self.tables.set_search(&text),
+            // A condition runs on the server, so it waits for Enter.
+            (Focus::Results, _) if self.open_table.is_some() => {}
             (Focus::Results, _) => self.results.set_filter(&text),
             (Focus::Editor, _) => {
                 let (row, column) = search.origin;
@@ -794,6 +955,13 @@ impl App {
                 self.close_search(true);
                 return false;
             }
+            (KeyCode::Enter, Focus::Results) if self.open_table.is_some() => {
+                let condition = search.text.lines()[0].clone();
+                self.set_condition(&condition);
+                if self.busy() {
+                    self.close_search(true);
+                }
+            }
             (KeyCode::Enter, Focus::Results) => self.close_search(true),
             (KeyCode::Enter, Focus::Browser) => {
                 self.browser_key(key);
@@ -823,7 +991,7 @@ impl App {
             return None;
         }
         match &mut self.popup {
-            Some(Popup::Value(_) | Popup::AllowWrites(_)) => None,
+            Some(Popup::Value(_) | Popup::Row(_) | Popup::AllowWrites(_)) => None,
             Some(Popup::Actions(picker, _)) => Some(picker.text()),
             Some(Popup::Filters(form)) => form.active_text(),
             None if self.connecting => self.form.active_text(),
@@ -858,7 +1026,7 @@ impl App {
             return None;
         }
         match (&self.popup, self.focus) {
-            (Some(Popup::Value(viewer)), _) => Some(viewer.text.clone()),
+            (Some(Popup::Value(viewer) | Popup::Row(viewer)), _) => Some(viewer.text.clone()),
             (Some(_), _) => None,
             (None, Focus::Browser) => match &self.redis {
                 Some(redis) => redis.entries().get(redis.list.selected).map(|e| match e {
@@ -1000,6 +1168,15 @@ impl App {
                     self.popup = None;
                 }
             }
+            Some(Popup::Row(_)) if matches!(key.code, KeyCode::Left | KeyCode::Right) => {
+                self.results.step_row(key.code == KeyCode::Right);
+                self.show_row();
+            }
+            Some(Popup::Row(viewer)) => {
+                if key.code == KeyCode::Char(' ') || viewer.key(key) {
+                    self.popup = None;
+                }
+            }
             Some(Popup::Filters(form)) => {
                 let action = form.key(key);
                 self.filter_action(action);
@@ -1088,6 +1265,9 @@ impl App {
             KeyCode::Esc if self.focus == Focus::Results && !self.results.filter().is_empty() => {
                 self.results.set_filter("");
             }
+            KeyCode::Esc if self.focus == Focus::Results && self.has_condition() => {
+                self.set_condition("");
+            }
             KeyCode::Esc => {
                 self.focus = Focus::Browser;
                 self.status.clear();
@@ -1168,7 +1348,7 @@ impl App {
             }
         } else if let Some(popup) = &mut self.popup {
             match popup {
-                Popup::Value(viewer) => {
+                Popup::Value(viewer) | Popup::Row(viewer) => {
                     if viewer.mouse(mouse) {
                         self.popup = None;
                     }
@@ -1256,7 +1436,11 @@ impl App {
                 click_text(&mut self.editor, self.panes[1], point);
                 self.editor.start_selection();
             }
-            Focus::Results => self.results.click(point),
+            Focus::Results => {
+                if self.results.click(point) {
+                    self.sort_column();
+                }
+            }
         }
     }
 
@@ -1300,7 +1484,7 @@ impl App {
         }
         self.draw_footer(frame, footer);
         match &mut self.popup {
-            Some(Popup::Value(viewer)) => viewer.draw(frame, area),
+            Some(Popup::Value(viewer) | Popup::Row(viewer)) => viewer.draw(frame, area),
             Some(Popup::Filters(form)) => form.draw(frame, area),
             Some(Popup::AllowWrites(confirm)) => confirm.draw(frame, area),
             Some(Popup::Actions(picker, _)) => picker.draw(frame, area),
@@ -1404,6 +1588,7 @@ impl App {
         let prompt = match search.pane {
             Focus::Browser => "/",
             Focus::Editor => " Find: ",
+            Focus::Results if self.open_table.is_some() => " WHERE ",
             Focus::Results => " Filter loaded rows: ",
         };
         let [label, text] = Layout::horizontal([
@@ -1467,6 +1652,10 @@ impl App {
         };
         let title = match self.results.filter_note() {
             Some(note) => format!(" {note} · Esc clears "),
+            None if self.has_condition() => {
+                let condition = self.open_table.as_ref().map_or("", |t| &t.page.condition);
+                format!(" {shown} · WHERE {condition} · Esc clears ")
+            }
             None => format!(" {kind} · {shown} "),
         };
         let mut block = panel(&title, self.focus == Focus::Results);
@@ -1491,7 +1680,8 @@ impl App {
                 "Run a query to see results here.",
             ),
         };
-        self.results.draw(frame, inner, hint);
+        let sorted = self.open_table.as_ref().and_then(|t| t.page.sort.as_ref());
+        self.results.draw(frame, inner, hint, sorted);
     }
 }
 

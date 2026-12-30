@@ -4,6 +4,7 @@
 use crate::{
     connection,
     db::{Database, Event, QueryResult, Sink, Summary, TableName},
+    preview::{self, Page},
     redis_browser::{BrowserSnapshot, KeyFilter},
     schema::{self, TableView},
     sql::{self, Dialect},
@@ -73,6 +74,8 @@ pub enum Work {
         ranges: Vec<Range<usize>>,
     },
     Inspect(TableName, TableView),
+    /// Loads one page of a table.
+    Page(Box<Page>),
     Tables {
         filter: KeyFilter,
         restart: bool,
@@ -90,6 +93,8 @@ pub enum Output {
         summary: String,
         snapshot: BrowserSnapshot,
     },
+    /// Like `Done`, with the key columns that were looked up for the page.
+    Page(Summary, Vec<String>),
     AccessChanged,
 }
 pub struct Report {
@@ -297,6 +302,15 @@ impl Session {
                 let query = schema::metadata_sql(&self.db, &table, view);
                 Ok(Output::Done(self.statement(&query, sink).await?))
             }
+            Work::Page(mut page) => {
+                let key = match page.key.take() {
+                    Some(key) => key,
+                    None => self.key_columns(&page.table).await?,
+                };
+                page.key = Some(key.clone());
+                let sql = page.sql(self.db.dialect());
+                Ok(Output::Page(self.statement(&sql, sink).await?, key))
+            }
             Work::Tables { filter, restart } => {
                 self.db.configure_redis(filter, restart)?;
                 let tables = self.db.tables().await;
@@ -311,6 +325,14 @@ impl Session {
             }
             Work::SetReadOnly(read_only) => self.change_access(read_only).await,
         }
+    }
+    async fn key_columns(&mut self, table: &TableName) -> Result<Vec<String>> {
+        let sql = preview::key_sql(&self.db, table);
+        let mut found = QueryResult::default();
+        self.statement(&sql, &mut |event| found.apply(event))
+            .await?;
+        let names = found.rows.iter().filter_map(|row| row.first());
+        Ok(names.map(ToString::to_string).collect())
     }
     async fn change_access(&mut self, read_only: bool) -> Result<Output> {
         if self.state.transaction != Transaction::None {

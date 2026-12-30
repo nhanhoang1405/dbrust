@@ -20,7 +20,7 @@ fn keyboard_focus_and_scrolling_are_distinct() {
     a.focus = Focus::Results;
     a.results.area = Rect::new(0, 0, 30, 6);
     a.results.result.columns = vec!["a".into(), "b".into(), "c".into()];
-    a.results.result.rows = vec![vec!["v".into(); 3]; 100];
+    a.results.result.rows = vec![vec!["a value with 25 characters".into(); 3]; 100];
     a.key(KeyEvent::new(KeyCode::Down, M::SHIFT));
     assert_eq!(a.results.y, 1);
     assert_eq!(a.results.row, 0);
@@ -40,7 +40,7 @@ fn mouse_scrolls_under_pointer_and_selects_cells() {
     a.panes[2] = Rect::new(10, 10, 30, 10);
     a.results.area = Rect::new(11, 11, 27, 7);
     a.results.result.columns = vec!["a".into(), "b".into()];
-    a.results.result.rows = vec![vec!["v".into(); 2]; 100];
+    a.results.result.rows = vec![vec!["a value with 25 characters".into(); 2]; 100];
     a.mouse(MouseEvent {
         kind: MouseEventKind::ScrollDown,
         column: 15,
@@ -380,7 +380,7 @@ fn cancelled_redis_filter_does_not_apply_and_wheel_keeps_y() {
     a.panes[2] = Rect::new(10, 10, 30, 10);
     a.results.area = Rect::new(11, 11, 27, 7);
     a.results.result.columns = vec!["x".into(); 4];
-    a.results.result.rows = vec![vec!["v".into(); 4]; 100];
+    a.results.result.rows = vec![vec!["a value with 25 characters".into(); 4]; 100];
     a.results.y = 5;
     a.mouse(MouseEvent {
         kind: MouseEventKind::ScrollDown,
@@ -994,6 +994,7 @@ async fn slash_searches_tables_and_filters_loaded_rows() {
     assert!(screen(&mut a, 120, 40).contains("orders"));
     assert_eq!(a.tables.selected().unwrap().name, "users");
 
+    run_sql(&mut a, "SELECT id FROM users").await;
     press(&mut a, KeyCode::Char('/'));
     a.paste("ann");
     press(&mut a, KeyCode::Enter);
@@ -1069,4 +1070,115 @@ fn long_lists_move_by_page_and_keep_the_selection_visible() {
         assert_eq!(a.tables.selected().unwrap().name, selected);
         assert!(screen(&mut a, 120, 40).contains(selected));
     }
+}
+#[tokio::test]
+async fn table_rows_sort_filter_and_page_on_the_server() {
+    let mut a = sqlite_app(
+        "CREATE TABLE people(id INTEGER PRIMARY KEY, name TEXT, city TEXT);
+         WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1500)
+         INSERT INTO people SELECT i, 'p' || i, CASE i % 3 WHEN 0 THEN 'Oslo' WHEN 1 THEN 'Rome' END FROM n",
+    )
+    .await;
+    a.focus = Focus::Browser;
+    press(&mut a, KeyCode::Enter);
+    wait_for_work(&mut a).await;
+    assert_eq!(a.results.len(), 1000);
+    assert!(
+        a.status.starts_with("Rows 1–1000 · N next page"),
+        "{}",
+        a.status
+    );
+    press(&mut a, KeyCode::Char('n'));
+    wait_for_work(&mut a).await;
+    assert_eq!(a.results.result.rows[0][0], "1001");
+    assert!(
+        a.status.starts_with("Rows 1001–1500 · P previous"),
+        "{}",
+        a.status
+    );
+    press(&mut a, KeyCode::Char('n'));
+    assert!(!a.busy() && a.status.contains("last page"));
+
+    // Sorting covers rows that were not loaded, and keeps the column selected.
+    press(&mut a, KeyCode::Char('s'));
+    wait_for_work(&mut a).await;
+    press(&mut a, KeyCode::Char('s'));
+    wait_for_work(&mut a).await;
+    assert_eq!(a.results.result.rows[0][0], "1500");
+    assert!(screen(&mut a, 120, 40).contains("id ↓"));
+    press(&mut a, KeyCode::Right);
+    press(&mut a, KeyCode::Right);
+    press(&mut a, KeyCode::Char('='));
+    wait_for_work(&mut a).await;
+    assert_eq!((a.results.len(), a.results.col), (500, 2));
+    assert!(screen(&mut a, 120, 40).contains("WHERE \"city\" = 'Oslo'"));
+
+    // The editor gets the same query, and nothing was changed there before.
+    assert_eq!(a.editor.lines().len(), 1);
+    a.focus = Focus::Browser;
+    press(&mut a, KeyCode::Char('e'));
+    let query = a.editor.lines().last().unwrap();
+    assert!(
+        query.contains("WHERE (\"city\" = 'Oslo') ORDER BY \"id\" DESC"),
+        "{query}"
+    );
+
+    // A wrong condition shows the server's error and can be corrected.
+    a.focus = Focus::Results;
+    press(&mut a, KeyCode::Char('/'));
+    a.paste(" AND nope = 1");
+    assert!(!a.busy());
+    press(&mut a, KeyCode::Enter);
+    wait_for_work(&mut a).await;
+    assert!(a.results.error.as_ref().unwrap().contains("nope"));
+    press(&mut a, KeyCode::Char('/'));
+    a.key(ctrl('a'));
+    a.paste("id > 1490; DELETE FROM people");
+    press(&mut a, KeyCode::Enter);
+    assert!(!a.busy() && a.status.contains("one condition"));
+    a.key(ctrl('a'));
+    a.paste("city IS NULL");
+    press(&mut a, KeyCode::Enter);
+    wait_for_work(&mut a).await;
+    assert_eq!(a.results.len(), 500);
+    press(&mut a, KeyCode::Esc);
+    wait_for_work(&mut a).await;
+    assert_eq!(a.results.len(), 1000);
+
+    // Results of typed SQL only sort what was loaded.
+    a.focus = Focus::Editor;
+    run_sql(&mut a, "SELECT 2 AS n UNION ALL SELECT 10 ORDER BY 1").await;
+    a.focus = Focus::Results;
+    press(&mut a, KeyCode::Char('s'));
+    press(&mut a, KeyCode::Char('s'));
+    assert_eq!(a.results.selected_text().unwrap(), "10");
+    assert!(a.status.contains("loaded rows only"));
+    press(&mut a, KeyCode::Char('n'));
+    assert!(a.status.contains("Only table rows"));
+}
+#[tokio::test]
+async fn the_row_view_shows_every_value_and_formats_json() {
+    let mut a = sqlite_app("CREATE TABLE t(a)").await;
+    run_sql(
+        &mut a,
+        r#"SELECT 1 AS id, '{"b":[1,2],"a":null}' AS payload, NULL AS gone UNION ALL SELECT 2, 'plain', 'x'"#,
+    )
+    .await;
+    a.focus = Focus::Results;
+    press(&mut a, KeyCode::Char(' '));
+    let shown = screen(&mut a, 55, 26);
+    for text in ["id       1", "    \"b\": [", "gone     NULL"] {
+        assert!(shown.contains(text), "missing {text}:\n{shown}");
+    }
+    press(&mut a, KeyCode::Right);
+    assert!(screen(&mut a, 55, 26).contains("payload  plain"));
+    a.key(ctrl('c'));
+    assert_eq!(
+        a.clipboard.paste().unwrap(),
+        "id       2\npayload  plain\ngone     x"
+    );
+    press(&mut a, KeyCode::Right);
+    press(&mut a, KeyCode::Char(' '));
+    assert!(a.popup.is_none());
+    assert_eq!(a.results.row, 1);
 }

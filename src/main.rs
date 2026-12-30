@@ -2,6 +2,8 @@ mod app;
 mod clipboard;
 mod connection;
 mod db;
+mod json;
+mod preview;
 mod redis_browser;
 mod redis_db;
 mod schema;
