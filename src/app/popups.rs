@@ -190,6 +190,7 @@ pub const HELP: &[HelpSection] = &[
         &[
             ("Ctrl+A / Z / Y", "Select all / undo / redo"),
             ("Ctrl+F", "Find; Enter next, ↑ previous"),
+            ("Ctrl+R", "Search past queries"),
             ("Enter", "New line"),
         ],
     ),

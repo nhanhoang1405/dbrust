@@ -25,7 +25,7 @@ with tempfile.TemporaryDirectory(prefix="dbrust-smoke-") as config:
     process = subprocess.Popen(
         [str(root / "target/debug/dbrust")],
         stdin=slave, stdout=slave, stderr=slave,
-        env={**os.environ, "TERM": "xterm-256color", "XDG_CONFIG_HOME": config, "DBRUST_CLIPBOARD": "internal"},
+        env={**os.environ, "TERM": "xterm-256color", "XDG_CONFIG_HOME": config, "XDG_DATA_HOME": config + "/data", "DBRUST_CLIPBOARD": "internal"},
         start_new_session=True,
     )
     os.close(slave)

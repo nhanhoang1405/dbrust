@@ -36,10 +36,11 @@ The startup screen always offers three methods. Use **F2**, click a method tab, 
 
 `dbrust <url>` connects directly, and `dbrust <name>` opens a saved connection by its name. Leave the password out of the URL to keep it out of your shell history; dbrust asks for it when the connection is known to need one.
 
-Each connection can have a name and two options. Tab to an option and press Space to change it:
+Each connection can have a name and three options. Tab to an option and press Space to change it:
 
 - **Production:** the connection is read-only until you allow writes with Alt+W, which lasts until the connection ends. Its panels have a red border. PostgreSQL, MySQL, and SQLite enforce this in the session. For Redis, dbrust blocks every command that the server does not mark as reading data. This guards against accidents; SQL such as `SET TRANSACTION READ WRITE` can still lift it on purpose. Connecting again by URL keeps the option on, so turn it off with E.
 - **Save password:** keep the password in the system keyring (Secret Service on Linux, Keychain on macOS, Credential Manager on Windows). It is stored after it has worked once.
+- **Keep history:** on by default. Keeps the editor text and past queries of this connection on this computer; see [Saved SQL](#saved-sql).
 
 When a server on another machine is reached without encryption, the editor shows `NOT ENCRYPTED`.
 
@@ -82,6 +83,7 @@ The workspace has a table browser, multiline SQL editor, results grid with schem
 | S in results | Sort by the selected column: ascending, descending, original order |
 | = in results | Keep only rows with the selected value |
 | N / P in results | Next / previous page of a table |
+| Ctrl+R | Search past queries: Enter adds one to the editor, Tab pins it, Delete removes it |
 | Ctrl+F | Find text in the editor; Enter and Up move between matches |
 | [ and ] in results | Previous / next result |
 | Enter in results | Open the full cell value, with wrapping and scrolling |
@@ -133,7 +135,15 @@ Opening a table shows 1,000 rows at a time, ordered by its primary key. Sorting,
 
 Results of your own SQL sort and filter only the rows that were loaded, and dbrust says that too.
 
-Columns fit their content up to 40 characters, or more when there is room, with horizontal scrolling. The selected cell appears on the result panel's bottom border. Enter opens a scrollable full-value viewer. Autocomplete, syntax highlighting, export, and saved query history are not implemented yet.
+Columns fit their content up to 40 characters, or more when there is room, with horizontal scrolling. The selected cell appears on the result panel's bottom border. Enter opens a scrollable full-value viewer. Autocomplete, syntax highlighting, and export are not implemented yet.
+
+### Saved SQL
+
+Each connection keeps its own editor text. It is saved when you run something, switch connections, or quit, and within two seconds of typing. Two dbrust windows on the same connection share one text, and the last one to save wins.
+
+Ctrl+R searches what you ran on this connection. The same text is listed once, with its latest run. The 1,000 most recent entries are kept, plus every pinned one. Statements that create or change a password are left out, as are Redis commands such as `AUTH`, `ACL`, and `CONFIG SET`, and scripts over 100 KB. The editor text is saved exactly as typed, including any password in it.
+
+The files are in the platform data directory, normally `~/.local/share/dbrust/connections` on Linux (respects `XDG_DATA_HOME`), and only your user can read them. Turning off **Keep history** or deleting a connection stops saving but leaves existing files there; delete its folder to remove them.
 
 ### Values
 
@@ -193,7 +203,7 @@ cargo build --locked
 python3 scripts/smoke_tui.py
 ```
 
-The Python smoke test uses a real Unix pseudo-terminal, an isolated config directory, and SQLite in memory. It exercises connection entry, bracketed paste, multiline SQL execution, function keys, history creation, and clean exit.
+The Python smoke test uses a real Unix pseudo-terminal, an isolated config directory, and SQLite in memory. It exercises connection entry, bracketed paste, multiline SQL execution, function keys, history creation, saved editor text, and clean exit.
 
 Seventeen server integration tests are explicitly ignored in the default run. Run them against dedicated test databases:
 
@@ -228,6 +238,7 @@ Planned work is listed in [docs/roadmap.md](docs/roadmap.md).
 - `src/schema.rs`: driver-specific columns, indexes, foreign keys, and definitions.
 - `src/session.rs`: cancellation, reconnecting, transaction state, and read-only access.
 - `src/secrets.rs`: passwords in the system keyring.
+- `src/storage.rs`: saved editor text and past queries.
 - `src/sql.rs`: SQL tokenizer and statement splitter.
 - `src/redis_db.rs`: bounded SCAN browser, pipelined metadata, typed previews, Redis commands, and integration tests.
 - `src/redis_browser.rs`: key filters, TTL predicates, namespace grouping, and sorting.

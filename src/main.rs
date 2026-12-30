@@ -10,6 +10,7 @@ mod schema;
 mod secrets;
 mod session;
 mod sql;
+mod storage;
 
 use anyhow::Result;
 use crossterm::{
@@ -69,7 +70,7 @@ async fn main() -> Result<()> {
         io::stdout(),
         PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
     );
-    let mut app = app::App::new(history);
+    let mut app = app::App::new(history, connection::data_folder());
     if let Some(target) = target {
         app.open(&target);
     }
@@ -96,6 +97,9 @@ async fn main() -> Result<()> {
             }
             redraw = true;
         }
+    }
+    if !app.save_editor() {
+        anyhow::bail!("{}", app.status);
     }
     Ok(())
 }

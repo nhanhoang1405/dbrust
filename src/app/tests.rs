@@ -11,7 +11,7 @@ fn press(a: &mut App, code: KeyCode) {
     a.key(KeyEvent::new(code, M::NONE));
 }
 fn app() -> App {
-    App::new(History::default())
+    App::new(History::default(), None)
 }
 #[test]
 fn keyboard_focus_and_scrolling_are_distinct() {
@@ -185,7 +185,7 @@ async fn startup_query_preview_and_history_reconnect() {
             .unwrap()
             .as_nanos()
     ));
-    let mut a = App::new(History::load_from(path.clone()).unwrap());
+    let mut a = App::new(History::load_from(path.clone()).unwrap(), None);
     a.paste("sqlite::memory:");
     a.key(KeyEvent::new(KeyCode::Enter, M::NONE));
     wait_for_work(&mut a).await;
@@ -207,7 +207,7 @@ async fn startup_query_preview_and_history_reconnect() {
     assert!(a.editor.lines()[0].contains("CREATE TABLE demo"));
     assert_eq!(a.focus, Focus::Results);
     assert_eq!(a.results.result.rows[0][0], "123");
-    let mut b = App::new(History::load_from(path.clone()).unwrap());
+    let mut b = App::new(History::load_from(path.clone()).unwrap(), None);
     assert!(b.form.mode == Mode::History);
     b.key(KeyEvent::new(KeyCode::Enter, M::NONE));
     wait_for_work(&mut b).await;
@@ -404,7 +404,7 @@ fn cancelled_redis_filter_does_not_apply_and_wheel_keeps_y() {
 async fn redis_app_connect_filter_inspect_and_history() {
     let url = std::env::var("DBRUST_TEST_REDIS_URL").unwrap();
     let path = std::env::temp_dir().join(format!("dbrust-redis-app-{}.json", std::process::id()));
-    let mut a = App::new(History::load_from(path.clone()).unwrap());
+    let mut a = App::new(History::load_from(path.clone()).unwrap(), None);
     a.form.set_mode(Mode::Url);
     a.paste(&url);
     a.connect().unwrap();
@@ -703,7 +703,7 @@ fn app_with_history(name: &str) -> (App, std::path::PathBuf) {
     let dir = std::env::temp_dir().join(format!("dbrust-{name}-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let history = History::load_from(dir.join("connections.json")).unwrap();
-    (App::new(history), dir)
+    (App::new(history, Some(dir.join("data"))), dir)
 }
 fn alt(c: char) -> KeyEvent {
     KeyEvent::new(KeyCode::Char(c), M::ALT)
@@ -780,7 +780,7 @@ async fn production_connections_stay_read_only_until_writes_are_allowed() {
     // Opening the same server by its plain URL or by its name keeps the protection.
     for target in [url.as_str(), "live"] {
         let history = History::load_from(dir.join("connections.json")).unwrap();
-        let mut b = App::new(history);
+        let mut b = App::new(history, Some(dir.join("data")));
         b.open(target);
         wait_for_work(&mut b).await;
         assert!(b.state.read_only, "{target}: {}", b.status);
@@ -1181,4 +1181,142 @@ async fn the_row_view_shows_every_value_and_formats_json() {
     press(&mut a, KeyCode::Char(' '));
     assert!(a.popup.is_none());
     assert_eq!(a.results.row, 1);
+}
+/// Connects to a database file in `dir`, using the options that `a` has saved for it.
+async fn open_file(a: &mut App, dir: &std::path::Path, name: &str) {
+    let url = format!("sqlite://{}?mode=rwc", dir.join(name).display());
+    a.open(&url);
+    wait_for_work(a).await;
+    assert!(!a.connecting, "{}", a.status);
+}
+fn editor_text(a: &App) -> String {
+    a.editor.lines().join("\n")
+}
+fn type_sql(a: &mut App, sql: &str) {
+    a.focus = Focus::Editor;
+    a.key(ctrl('a'));
+    a.paste(sql);
+}
+#[tokio::test]
+async fn editor_text_and_past_queries_survive_a_restart() {
+    let (mut a, dir) = app_with_history("restart");
+    open_file(&mut a, &dir, "one.db").await;
+    assert_eq!(editor_text(&a), "SELECT 1 AS hello;");
+    type_sql(&mut a, "SELECT 'é'\n  AS first;\nSELECT nope");
+    press(&mut a, KeyCode::F(5));
+    wait_for_work(&mut a).await;
+    a.key(ctrl('a'));
+    press(&mut a, KeyCode::Up);
+    a.key(KeyEvent::new(KeyCode::F(5), M::SHIFT));
+    wait_for_work(&mut a).await;
+    // Typing is saved without running anything.
+    a.paste("-- later\n");
+    let text = editor_text(&a);
+    assert!(a.save_at.is_some());
+    a.save_at = Some(Instant::now());
+    a.poll();
+    assert!(a.save_at.is_none());
+
+    // Another connection has its own text, and coming back restores the first.
+    open_file(&mut a, &dir, "two.db").await;
+    assert_eq!(editor_text(&a), "SELECT 1 AS hello;");
+    open_file(&mut a, &dir, "one.db").await;
+    assert_eq!(editor_text(&a), text);
+
+    let history = History::load_from(dir.join("connections.json")).unwrap();
+    let mut a = App::new(history, Some(dir.join("data")));
+    open_file(&mut a, &dir, "one.db").await;
+    assert_eq!(editor_text(&a), text);
+    a.key(ctrl('r'));
+    for (width, height) in [(55, 26), (120, 40)] {
+        let shown = screen(&mut a, width, height);
+        for part in ["Past queries", "failed · ", "SELECT nope", "Tab pin"] {
+            assert!(shown.contains(part), "missing {part}:\n{shown}");
+        }
+    }
+    // Pinning keeps the same query selected while it moves to the top.
+    a.paste("select");
+    press(&mut a, KeyCode::Down);
+    let Some(Popup::PastQueries(picker, entries)) = &a.popup else {
+        panic!("closed");
+    };
+    let Picked::Item(i) = picker.current() else {
+        panic!("nothing selected");
+    };
+    let chosen = entries[i].text.clone();
+    press(&mut a, KeyCode::Tab);
+    assert!(screen(&mut a, 120, 40).contains("★ SELECT"));
+    press(&mut a, KeyCode::Enter);
+    assert!(a.popup.is_none());
+    assert_eq!(editor_text(&a), format!("{text}\n\n{chosen}"));
+    a.key(ctrl('z'));
+    assert_eq!(editor_text(&a), text);
+
+    // Removing leaves the others.
+    let count = a.storage.history().unwrap().len();
+    a.key(ctrl('r'));
+    press(&mut a, KeyCode::Delete);
+    let left = a.storage.history().unwrap();
+    assert_eq!(left.len(), count - 1);
+    assert!(!left.iter().any(|e| e.text == chosen));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+#[tokio::test]
+async fn statements_with_passwords_are_not_recorded() {
+    let (mut a, dir) = app_with_history("secret");
+    open_file(&mut a, &dir, "one.db").await;
+    for sql in ["ALTER ROLE x PASSWORD 'hunter2'", "SELECT 2"] {
+        type_sql(&mut a, sql);
+        press(&mut a, KeyCode::F(5));
+        wait_for_work(&mut a).await;
+    }
+    let texts: Vec<_> = a.storage.history().unwrap();
+    assert_eq!(texts.len(), 1);
+    assert_eq!(texts[0].text, "SELECT 2");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+#[tokio::test]
+async fn text_is_never_lost_when_it_cannot_be_saved() {
+    let (mut a, dir) = app_with_history("unsaved");
+    // With the history off, nothing reaches the disk, but the text stays while dbrust runs.
+    let url = format!("sqlite://{}?mode=rwc", dir.join("one.db").display());
+    let mut saved = SavedConnection::from_url(&url).unwrap();
+    saved.options.keep_history = false;
+    a.history.remember(saved).unwrap();
+    open_file(&mut a, &dir, "one.db").await;
+    type_sql(&mut a, "SELECT 'private'");
+    press(&mut a, KeyCode::F(5));
+    wait_for_work(&mut a).await;
+    assert!(!dir.join("data").exists());
+    a.key(ctrl('r'));
+    assert!(a.popup.is_none() && a.status.contains("does not keep"));
+    // The same goes for a folder that cannot be written.
+    open_file(&mut a, &dir, "two.db").await;
+    assert_eq!(editor_text(&a), "SELECT 1 AS hello;");
+    std::fs::write(dir.join("data"), "in the way").unwrap();
+    type_sql(&mut a, "SELECT 'two'");
+    assert!(!a.save_editor());
+    assert!(a.status.contains("Could not save your SQL"), "{}", a.status);
+    open_file(&mut a, &dir, "one.db").await;
+    assert_eq!(editor_text(&a), "SELECT 'private'");
+    open_file(&mut a, &dir, "two.db").await;
+    assert_eq!(editor_text(&a), "SELECT 'two'");
+    assert!(a.status.contains("not being saved"), "{}", a.status);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+#[tokio::test]
+async fn saved_sql_follows_a_connection_to_its_new_url() {
+    let (mut a, dir) = app_with_history("moved");
+    open_file(&mut a, &dir, "one.db").await;
+    type_sql(&mut a, "SELECT 'before'");
+    a.save_editor();
+    let moved = format!("sqlite://{}?mode=rwc", dir.join("two.db").display());
+    let saved = SavedConnection::from_url(&moved).unwrap();
+    a.form_action(FormAction::Save(0, saved));
+    type_sql(&mut a, "SELECT 'after'");
+    assert!(a.save_editor());
+    open_file(&mut a, &dir, "two.db").await;
+    assert_eq!(editor_text(&a), "SELECT 'after'");
+    assert_eq!(std::fs::read_dir(dir.join("data")).unwrap().count(), 1);
+    std::fs::remove_dir_all(dir).unwrap();
 }

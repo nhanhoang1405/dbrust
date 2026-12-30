@@ -1,6 +1,6 @@
 //! The result grid: rows, the selected cell, scrolling, and query errors.
 
-use super::ui::{ACCENT, ERROR, MUTED, muted, selected};
+use super::ui::{ACCENT, ERROR, MUTED, clip, muted, selected};
 use crate::db::{Cell, Event, QueryResult};
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::{prelude::*, widgets::*};
@@ -467,18 +467,6 @@ impl Grid {
 fn text_width(value: &str, limit: usize) -> usize {
     let chars = value.chars().take(limit);
     chars.map(|c| c.width().unwrap_or(1)).sum()
-}
-/// Cuts a value to `width` display columns on one line.
-fn clip(value: &str, width: usize) -> String {
-    let mut used = 0;
-    value
-        .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .take_while(|c| {
-            used += c.width().unwrap_or(0);
-            used <= width
-        })
-        .collect()
 }
 /// Fits a value into a cell of `width` display columns, including its separator.
 fn cell_text(value: &str, width: usize) -> String {

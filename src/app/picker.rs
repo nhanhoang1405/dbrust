@@ -1,6 +1,6 @@
 //! A popup that narrows a list while typing.
 
-use super::ui::{ScrollList, centered, field, input, muted, panel};
+use super::ui::{ScrollList, centered, clip, field, input, muted, panel};
 use crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::{prelude::*, widgets::*};
 use ratatui_textarea::TextArea;
@@ -10,6 +10,8 @@ pub struct Item {
     pub label: String,
     /// Shown on the right, and searched too.
     pub detail: String,
+    /// The complete text, shown below the list while the item is selected, and searched too.
+    pub body: String,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Picked {
@@ -20,6 +22,7 @@ pub enum Picked {
 }
 pub struct Picker {
     title: String,
+    hint: &'static str,
     text: TextArea<'static>,
     items: Vec<Item>,
     matches: Vec<usize>,
@@ -27,8 +30,9 @@ pub struct Picker {
     list_area: Rect,
 }
 impl Picker {
-    pub fn new(title: &str, items: Vec<Item>) -> Self {
+    pub fn new(title: &str, hint: &'static str, items: Vec<Item>) -> Self {
         Self {
+            hint,
             title: format!(" {title} · type to search "),
             text: input("", false),
             matches: (0..items.len()).collect(),
@@ -44,7 +48,7 @@ impl Picker {
     pub fn search(&mut self) {
         let query = self.text.lines()[0].to_lowercase();
         let matches = |item: &Item| {
-            let text = format!("{} {}", item.label, item.detail).to_lowercase();
+            let text = format!("{} {} {}", item.label, item.detail, item.body).to_lowercase();
             query.split_whitespace().all(|word| text.contains(word))
         };
         let found: Vec<usize> = (0..self.items.len())
@@ -55,8 +59,19 @@ impl Picker {
             self.list.reset();
         }
     }
+    /// Replaces the items after one of them changed. Follows the item that moved to `moved`, or
+    /// keeps the position when it is gone.
+    pub fn set_items(&mut self, items: Vec<Item>, moved: Option<usize>) {
+        self.items = items;
+        let position = self.list.selected;
+        self.matches.clear();
+        self.search();
+        let moved = moved.and_then(|item| self.matches.iter().position(|i| *i == item));
+        self.list.selected = moved.unwrap_or(position);
+        self.list.clamp(self.matches.len());
+    }
     /// The highlighted item.
-    fn current(&self) -> Picked {
+    pub fn current(&self) -> Picked {
         self.matches
             .get(self.list.selected)
             .map_or(Picked::Nothing, |i| Picked::Item(*i))
@@ -104,24 +119,39 @@ impl Picker {
         self.list_area.y.saturating_add(1).saturating_add(items)
     }
     pub fn draw(&mut self, frame: &mut Frame, area: Rect) {
-        let height = (self.items.len() as u16).saturating_add(5).min(24);
-        let popup = centered(area, 80, height);
+        let body = match self.current() {
+            Picked::Item(i) if !self.items[i].body.is_empty() => 7,
+            _ => 0,
+        };
+        let height = self.items.len().min(24) as u16 + 5 + body;
+        let popup = centered(area, 80, height.min(24 + body));
         frame.render_widget(Clear, popup);
-        let [text, list] =
-            Layout::vertical([Constraint::Length(3), Constraint::Min(0)]).areas(popup);
+        let [text, list, preview] = Layout::vertical([
+            Constraint::Length(3),
+            Constraint::Min(5),
+            Constraint::Length(body),
+        ])
+        .areas(popup);
+        if let Picked::Item(i) = self.current()
+            && body > 0
+        {
+            let text = Paragraph::new(self.items[i].body.as_str()).wrap(Wrap { trim: false });
+            frame.render_widget(text.block(panel("", false)), preview);
+        }
         field(frame, text, &mut self.text, &self.title, true);
         self.list_area = list;
         let room = list.width.saturating_sub(5) as usize;
         let items = self.matches.iter().map(|i| {
             let item = &self.items[*i];
-            let gap = room.saturating_sub(item.label.width() + item.detail.width());
+            let label = clip(&item.label, room.saturating_sub(item.detail.width() + 1));
+            let gap = room.saturating_sub(label.width() + item.detail.width());
             Line::from(vec![
-                item.label.as_str().into(),
+                label.into(),
                 " ".repeat(gap.max(1)).into(),
                 Span::styled(item.detail.as_str(), muted()),
             ])
         });
-        let block = panel("", false).title_bottom(" ↑↓ select · Enter choose · Esc close ");
+        let block = panel("", false).title_bottom(self.hint);
         self.list.draw(frame, list, block, items);
     }
 }

@@ -12,6 +12,7 @@ pub enum Action {
     ToggleWrites,
     Search,
     FindInEditor,
+    PastQueries,
     EditPreview,
     View(TableView),
     NextView,
@@ -82,6 +83,12 @@ const ACTIONS: &[(Action, &str, &str, For)] = &[
         Action::FindInEditor,
         "Find in the editor",
         "Ctrl+F",
+        For::Both,
+    ),
+    (
+        Action::PastQueries,
+        "Search past queries",
+        "Ctrl+R",
         For::Both,
     ),
     (
@@ -184,8 +191,12 @@ pub fn list(redis: bool) -> (Picker, Vec<Action>) {
         .map(|(_, label, keys, _)| Item {
             label: (*label).into(),
             detail: (*keys).into(),
+            body: String::new(),
         })
         .collect();
     let actions = shown().map(|a| a.0).collect();
-    (Picker::new("Actions", items), actions)
+    (
+        Picker::new("Actions", " ↑↓ select · Enter run · Esc close ", items),
+        actions,
+    )
 }

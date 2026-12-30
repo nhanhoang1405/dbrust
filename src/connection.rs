@@ -1,3 +1,4 @@
+use crate::storage::write_private;
 use anyhow::{Context, Result, bail};
 use directories::ProjectDirs;
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
@@ -16,13 +17,24 @@ pub struct SavedConnection {
     pub options: Options,
 }
 /// Choices the user makes for a saved connection.
-#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct Options {
     /// Connect read-only until writes are explicitly allowed.
     pub production: bool,
     /// Keep the password in the system keyring.
     pub save_password: bool,
+    /// Keep the editor text and the run history on this computer.
+    pub keep_history: bool,
+}
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            production: false,
+            save_password: false,
+            keep_history: true,
+        }
+    }
 }
 
 impl SavedConnection {
@@ -185,6 +197,11 @@ fn encode_component(value: &str) -> String {
     utf8_percent_encode(value, NON_ALPHANUMERIC).to_string()
 }
 
+/// Where the editor text and run history are kept.
+pub fn data_folder() -> Option<PathBuf> {
+    ProjectDirs::from("", "", "dbrust").map(|dirs| dirs.data_dir().join("connections"))
+}
+
 #[derive(Default)]
 pub struct History {
     pub entries: Vec<SavedConnection>,
@@ -263,8 +280,8 @@ impl History {
             .position(|e| !e.name.is_empty() && e.name == target)
             .or_else(|| self.entries.iter().position(|e| e.url == target))
     }
-    /// Adds what is already known about this server. Turning an option off needs an explicit
-    /// edit, so typing the URL of a production server never makes it writable.
+    /// Adds what is already known about this server. Undoing a choice needs an explicit edit, so
+    /// typing the URL of a production server never makes it writable.
     pub fn merge(&self, mut entry: SavedConnection) -> SavedConnection {
         if let Some(known) = self.entries.iter().find(|e| e.url == entry.url) {
             if entry.name.is_empty() {
@@ -272,6 +289,7 @@ impl History {
             }
             entry.options.production |= known.options.production;
             entry.options.save_password |= known.options.save_password;
+            entry.options.keep_history &= known.options.keep_history;
         }
         entry
     }
@@ -304,8 +322,6 @@ impl History {
         self.save()
     }
     fn save(&mut self) -> Result<()> {
-        let parent = self.path.parent().context("Invalid history path")?;
-        fs::create_dir_all(parent)?;
         if self.invalid_file {
             fs::rename(&self.path, self.aside())?;
             self.invalid_file = false;
@@ -316,20 +332,7 @@ impl History {
             .map(serde_json::to_value)
             .collect::<Result<Vec<_>, _>>()?;
         saved.extend(self.unreadable.iter().cloned());
-        let temp = self.path.with_extension("json.tmp");
-        let mut options = fs::OpenOptions::new();
-        options.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        use std::io::Write;
-        let mut file = options.open(&temp)?;
-        file.write_all(serde_json::to_string_pretty(&saved)?.as_bytes())?;
-        file.sync_all()?;
-        fs::rename(temp, &self.path)?;
-        Ok(())
+        write_private(&self.path, &serde_json::to_string_pretty(&saved)?)
     }
 }
 

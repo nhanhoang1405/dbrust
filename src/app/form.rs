@@ -29,18 +29,21 @@ pub enum Mode {
 enum Toggle {
     Production,
     SavePassword,
+    KeepHistory,
 }
 impl Toggle {
     fn label(self) -> &'static str {
         match self {
             Self::Production => "Production",
             Self::SavePassword => "Save password",
+            Self::KeepHistory => "Keep history",
         }
     }
     fn of(self, options: &mut Options) -> &mut bool {
         match self {
             Self::Production => &mut options.production,
             Self::SavePassword => &mut options.save_password,
+            Self::KeepHistory => &mut options.keep_history,
         }
     }
 }
@@ -144,7 +147,11 @@ impl ConnectionForm {
         match self.mode {
             Mode::History => &[],
             Mode::Password => &[Toggle::SavePassword],
-            Mode::Url | Mode::Manual | Mode::Edit => &[Toggle::Production, Toggle::SavePassword],
+            Mode::Url | Mode::Manual | Mode::Edit => &[
+                Toggle::Production,
+                Toggle::SavePassword,
+                Toggle::KeepHistory,
+            ],
         }
     }
     /// The toggle that has keyboard focus.
@@ -495,6 +502,9 @@ impl ConnectionForm {
             let hint = match self.focused_toggle() {
                 Some(Toggle::Production) => {
                     "Read-only until you allow writes with Alt+W. Space changes this."
+                }
+                Some(Toggle::KeepHistory) => {
+                    "Keeps the editor text and past queries on this computer. Space changes this."
                 }
                 _ => "Keeps the password in the system keyring. Space changes this.",
             };

@@ -235,3 +235,15 @@ impl ScrollList {
         );
     }
 }
+/// Cuts a value to `width` display columns on one line.
+pub fn clip(value: &str, width: usize) -> String {
+    let mut used = 0;
+    value
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take_while(|c| {
+            used += c.width().unwrap_or(0);
+            used <= width
+        })
+        .collect()
+}

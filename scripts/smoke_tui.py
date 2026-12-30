@@ -22,7 +22,7 @@ root = Path(__file__).resolve().parent.parent
 with tempfile.TemporaryDirectory(prefix="dbrust-smoke-") as config:
     master, slave = pty.openpty()
     fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 120, 0, 0))
-    env = {**os.environ, "TERM": "xterm-256color", "XDG_CONFIG_HOME": config}
+    env = {**os.environ, "TERM": "xterm-256color", "XDG_CONFIG_HOME": config, "XDG_DATA_HOME": config + "/data"}
     for name in ("DBRUST_CLIPBOARD", "DISPLAY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET"):
         env.pop(name, None)
     process = subprocess.Popen(
@@ -102,7 +102,11 @@ with tempfile.TemporaryDirectory(prefix="dbrust-smoke-") as config:
         os.write(master, b"\x11")  # Ctrl+Q
         process.wait(timeout=5)
         assert process.returncode == 0
-        print("PASS: startup, bracketed paste, SQLite connection, multiline query, OSC 52 copy and fallback paste, F5, schema tabs, Shift+wheel, full-value popup, footer actions, history, clean exit")
+        [saved] = Path(config, "data", "dbrust", "connections").iterdir()
+        for name in ("editor.sql", "history.jsonl"):
+            assert "SELECT" in (saved / name).read_text(), name
+            assert (saved / name).stat().st_mode & 0o777 == 0o600, name
+        print("PASS: startup, bracketed paste, SQLite connection, multiline query, OSC 52 copy and fallback paste, F5, schema tabs, Shift+wheel, full-value popup, footer actions, history, saved SQL, clean exit")
     finally:
         if process.poll() is None:
             os.killpg(process.pid, signal.SIGTERM)

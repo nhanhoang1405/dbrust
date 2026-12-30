@@ -21,6 +21,7 @@ use crate::{
     secrets::Keyring,
     session::{self, Cancel, Output, Report, Session, Transaction, Work},
     sql::{self, Dialect},
+    storage::{self, Entry, Storage},
 };
 use actions::Action;
 use anyhow::Result;
@@ -29,13 +30,19 @@ use crossterm::event::{
 };
 use form::{ConnectionForm, FormAction, Request};
 use grid::Grid;
-use picker::{Picked, Picker};
+use picker::{Item, Picked, Picker};
 use popups::{Answer, Confirm, Help, Viewer};
 use ratatui::{prelude::*, widgets::*};
 use ratatui_textarea::{CursorMove, TextArea};
 use redis_panel::{Control, FilterAction, FilterForm, RedisPanel};
 use results::{Results, tab_name};
-use std::{ops::Range, sync::Arc};
+use std::{
+    collections::HashMap,
+    ops::Range,
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use tables::TableBrowser;
 use tokio::sync::{Mutex, mpsc};
 use ui::{ACCENT, button, click_text, field, input, muted, panel, selected_text};
@@ -77,6 +84,8 @@ struct Job {
     statement: String,
     started: usize,
     total: usize,
+    /// The SQL to add to the history when it has finished.
+    record: Option<(String, Instant)>,
 }
 impl Job {
     fn new(task: Task, cancel: Cancel) -> Self {
@@ -88,6 +97,7 @@ impl Job {
             statement: String::new(),
             started: 0,
             total: 0,
+            record: None,
         }
     }
 }
@@ -124,6 +134,7 @@ enum Popup {
     Row(Viewer),
     Filters(Box<FilterForm>),
     Actions(Box<Picker>, Vec<Action>),
+    PastQueries(Box<Picker>, Vec<Entry>),
     AllowWrites(Confirm),
 }
 
@@ -137,6 +148,15 @@ pub struct App {
     state: session::State,
     connection: SavedConnection,
     keyring: Keyring,
+    /// Holds the files of every connection.
+    data_folder: Option<PathBuf>,
+    /// The files of this connection.
+    storage: Storage,
+    /// The editor text in its file, and when to look for changes next.
+    saved_text: String,
+    save_at: Option<Instant>,
+    /// Editor text that is not in a file, by connection URL, for as long as dbrust runs.
+    unsaved: HashMap<String, String>,
     focus: Focus,
     tables: TableBrowser,
     /// Present while connected to a Redis-compatible server, in place of `tables`.
@@ -152,7 +172,7 @@ pub struct App {
     popup: Option<Popup>,
     /// Opens above any other popup.
     help: Option<Help>,
-    status: String,
+    pub status: String,
     job: Option<Job>,
     quit: bool,
     tx: mpsc::UnboundedSender<Message>,
@@ -161,7 +181,7 @@ pub struct App {
     buttons: [Rect; 4],
 }
 impl App {
-    pub fn new(history: History) -> Self {
+    pub fn new(history: History, data_folder: Option<PathBuf>) -> Self {
         let form = ConnectionForm::new(!history.entries.is_empty());
         let status = history
             .warning()
@@ -175,6 +195,11 @@ impl App {
             session: None,
             state: session::State::default(),
             connection: SavedConnection::default(),
+            data_folder,
+            storage: Storage::default(),
+            saved_text: String::new(),
+            save_at: None,
+            unsaved: HashMap::new(),
             #[cfg(not(test))]
             keyring: Keyring::System,
             #[cfg(test)]
@@ -182,7 +207,7 @@ impl App {
             focus: Focus::Editor,
             tables: TableBrowser::default(),
             redis: None,
-            editor: input("SELECT 1 AS hello;", false),
+            editor: editor("SELECT 1 AS hello;"),
             results: Results::default(),
             active_object: String::new(),
             open_table: None,
@@ -228,6 +253,9 @@ impl App {
     /// Applies finished background work and reports whether anything changed.
     pub fn poll(&mut self) -> bool {
         let mut changed = false;
+        if self.save_at.is_some_and(|at| at <= Instant::now()) {
+            changed |= !self.save_editor();
+        }
         while let Ok(message) = self.rx.try_recv() {
             changed = true;
             match message {
@@ -303,9 +331,13 @@ impl App {
         self.status = format!("{what} Esc cancels.");
     }
     fn finished(&mut self, report: Report) {
-        let Some(job) = self.job.take() else {
+        let Some(mut job) = self.job.take() else {
             return;
         };
+        if let Some((text, started)) = job.record.take() {
+            let entry = Entry::new(text, started.elapsed().as_millis(), report.outcome.is_ok());
+            self.keep(self.storage.record(entry));
+        }
         self.state = report.state;
         let status = match report.outcome {
             Ok(Output::Done(summary)) => {
@@ -425,9 +457,16 @@ impl App {
     }
     fn connected(&mut self, connected: Connected, saved: SavedConnection) {
         let redis = connected.session.is_redis();
-        if redis || self.redis.is_some() {
-            self.editor = input(if redis { "PING" } else { "SELECT 1 AS hello;" }, false);
+        let unsaved = !self.save_editor() || !self.storage.is_enabled();
+        if self.session.is_some() && unsaved {
+            let text = self.editor.lines().join("\n");
+            self.unsaved.insert(self.connection.url.clone(), text);
         }
+        self.storage = match &self.data_folder {
+            Some(folder) if saved.options.keep_history => Storage::new(folder, &saved.url),
+            _ => Storage::default(),
+        };
+        let kept = self.storage.load_editor();
         self.redis = redis.then(|| RedisPanel::new(connected.snapshot));
         self.tables = TableBrowser::new(if redis { vec![] } else { connected.tables });
         self.state = connected.session.state();
@@ -456,9 +495,50 @@ impl App {
             self.forget_password(old);
         }
         self.connection = saved.clone();
+        let text = match kept {
+            Ok(text) => text.filter(|text| !text.trim().is_empty()),
+            Err(e) => {
+                // Writing now could replace text that is only unreadable for the moment.
+                self.storage = Storage::default();
+                self.status = format!("The editor text is not being saved: {e:#}");
+                None
+            }
+        };
+        self.saved_text = text.clone().unwrap_or_default();
+        let text = self.unsaved.remove(&saved.url).or(text);
+        let example = if redis { "PING" } else { "SELECT 1 AS hello;" };
+        self.editor = editor(text.as_deref().unwrap_or(example));
         if let Err(e) = self.history.remember(saved) {
             self.status = format!("Could not save the connection: {e}");
         }
+    }
+    /// Saves the editor text in two seconds, along with what is typed until then.
+    fn save_soon(&mut self) {
+        let at = Instant::now() + Duration::from_secs(2);
+        self.save_at.get_or_insert(at);
+    }
+    /// Writes the editor text to its file if it changed. Returns whether that went well.
+    pub fn save_editor(&mut self) -> bool {
+        self.save_at = None;
+        if self.session.is_none() || !self.storage.is_enabled() {
+            return true;
+        }
+        let text = self.editor.lines().join("\n");
+        if text == self.saved_text {
+            return true;
+        }
+        let saved = self.keep(self.storage.save_editor(&text));
+        if saved {
+            self.saved_text = text;
+        }
+        saved
+    }
+    /// Reports when SQL could not be kept.
+    fn keep(&mut self, outcome: Result<()>) -> bool {
+        if let Err(e) = &outcome {
+            self.status = format!("Could not save your SQL: {e:#}");
+        }
+        outcome.is_ok()
     }
     /// Removes the saved connection's password from the system keyring, if it has one there.
     fn forget_password(&self, index: usize) {
@@ -569,7 +649,16 @@ impl App {
         if let Some(redis) = &mut self.redis {
             redis.clear_value();
         }
+        self.save_editor();
         let total = ranges.len();
+        let dialect = self.redis.is_none().then_some(self.dialect);
+        let ran = match (ranges.first(), ranges.last()) {
+            (Some(first), Some(last)) => text[first.start..last.end].to_owned(),
+            _ => String::new(),
+        };
+        let record = !ran.is_empty()
+            && ran.len() <= storage::MAX_LENGTH
+            && !storage::has_password(&ran, dialect);
         self.start(
             Task::Query,
             Work::Script { text, ranges },
@@ -578,6 +667,7 @@ impl App {
         if let Some(job) = &mut self.job {
             job.part = part;
             job.total = total;
+            job.record = record.then(|| (ran, Instant::now()));
         }
     }
     /// The parts of `text` to run, and whether that leaves some of it out.
@@ -795,14 +885,57 @@ impl App {
             Some(open) if open.page.table == *table => open.page.editable_sql(self.dialect),
             _ => Page::new(table.clone()).editable_sql(self.dialect),
         };
+        self.append_to_editor(&query);
+        self.status = "Preview query added to the editor. Ctrl+Z removes it.".into();
+    }
+    /// Adds text after the existing SQL, so that nothing is lost and one undo removes it.
+    fn append_to_editor(&mut self, text: &str) {
         self.editor.cancel_selection();
         self.editor.move_cursor(CursorMove::Bottom);
         self.editor.move_cursor(CursorMove::End);
         let empty = self.editor.lines().iter().all(|l| l.trim().is_empty());
-        self.editor
-            .insert_str(if empty { query } else { format!("\n\n{query}") });
+        let gap = if empty { "" } else { "\n\n" };
+        self.editor.insert_str(format!("{gap}{text}"));
+        self.save_soon();
         self.focus = Focus::Editor;
-        self.status = "Preview query added to the editor. Ctrl+Z removes it.".into();
+    }
+    fn past_queries(&mut self) {
+        if !self.storage.is_enabled() {
+            self.status = "This connection does not keep a history.".into();
+            return;
+        }
+        match self.storage.history() {
+            Ok(entries) if entries.is_empty() => self.status = "No past queries yet.".into(),
+            Ok(entries) => {
+                let hint = " Enter add to editor · Tab pin · Del remove · Esc ";
+                let picker = Picker::new("Past queries", hint, past_items(&entries));
+                self.popup = Some(Popup::PastQueries(Box::new(picker), entries));
+            }
+            Err(e) => self.status = format!("Cannot read the past queries: {e:#}"),
+        }
+    }
+    /// Pins or removes the selected past query.
+    fn change_past_query(&mut self, remove: bool) {
+        let Some(Popup::PastQueries(picker, entries)) = &mut self.popup else {
+            return;
+        };
+        let Picked::Item(i) = picker.current() else {
+            return;
+        };
+        let text = entries[i].text.clone();
+        let outcome = if remove {
+            self.storage.forget(&text)
+        } else {
+            self.storage.toggle_pin(&text)
+        };
+        match outcome.and_then(|()| self.storage.history()) {
+            Ok(changed) => {
+                let moved = changed.iter().position(|e| e.text == text);
+                picker.set_items(past_items(&changed), moved);
+                *entries = changed;
+            }
+            Err(e) => self.status = format!("Could not change the past queries: {e:#}"),
+        }
     }
 
     // --- Actions and search ---
@@ -862,6 +995,7 @@ impl App {
                 self.focus = Focus::Editor;
                 self.start_search(Focus::Editor);
             }
+            Action::PastQueries => self.past_queries(),
             Action::EditPreview => self.edit_preview_query(),
             Action::View(view) => self.show_view(view),
             Action::NextView => self.show_view(self.tables.view_after(1)),
@@ -992,7 +1126,7 @@ impl App {
         }
         match &mut self.popup {
             Some(Popup::Value(_) | Popup::Row(_) | Popup::AllowWrites(_)) => None,
-            Some(Popup::Actions(picker, _)) => Some(picker.text()),
+            Some(Popup::Actions(picker, _) | Popup::PastQueries(picker, _)) => Some(picker.text()),
             Some(Popup::Filters(form)) => form.active_text(),
             None if self.connecting => self.form.active_text(),
             None if self.search.is_some() => self.search.as_mut().map(|s| &mut s.text),
@@ -1014,8 +1148,11 @@ impl App {
     /// Updates lists that depend on a text field.
     fn text_changed(&mut self) {
         self.update_search();
-        if let Some(Popup::Actions(picker, _)) = &mut self.popup {
+        if let Some(Popup::Actions(picker, _) | Popup::PastQueries(picker, _)) = &mut self.popup {
             picker.search();
+        }
+        if !self.connecting {
+            self.save_soon();
         }
     }
     fn copy_text(&mut self) -> Option<String> {
@@ -1087,13 +1224,17 @@ impl App {
     fn control_key(&mut self, c: char) -> bool {
         match c {
             'q' => self.quit = true,
-            'p' | 'f' if self.connecting || self.help.is_some() || self.popup.is_some() => {
+            'p' | 'f' | 'r' if self.connecting || self.help.is_some() || self.popup.is_some() => {
                 return false;
             }
             'p' => {
                 self.close_search(true);
                 let (picker, actions) = actions::list(self.redis.is_some());
                 self.popup = Some(Popup::Actions(Box::new(picker), actions));
+            }
+            'r' => {
+                self.close_search(true);
+                self.past_queries();
             }
             'f' => {
                 self.close_search(true);
@@ -1142,8 +1283,24 @@ impl App {
             FormAction::Invalid(why) => self.status = why,
             FormAction::Save(index, saved) => {
                 let old = &self.history.entries[index];
+                let old_url = old.url.clone();
                 if !saved.options.save_password || saved.url != old.url {
                     self.forget_password(index);
+                }
+                let moved = match &self.data_folder {
+                    Some(folder) => Storage::rename(folder, &old_url, &saved.url),
+                    None => Ok(()),
+                };
+                if let Err(e) = moved {
+                    self.status = format!("Could not keep its history: {e}");
+                    return;
+                }
+                // The open connection keeps using its own files after they moved.
+                if self.connection.url == old_url
+                    && self.storage.is_enabled()
+                    && let Some(folder) = &self.data_folder
+                {
+                    self.storage = Storage::new(folder, &saved.url);
                 }
                 self.status = match self.history.replace(index, saved) {
                     Ok(()) => "Saved. Changes apply the next time you connect.".into(),
@@ -1154,7 +1311,7 @@ impl App {
             FormAction::Delete(index) => {
                 self.forget_password(index);
                 self.status = match self.history.remove(index) {
-                    Ok(()) => "Connection deleted.".into(),
+                    Ok(()) => "Connection deleted. Its saved SQL was kept.".into(),
                     Err(e) => format!("Could not save the connections: {e}"),
                 };
                 self.form = ConnectionForm::with_saved(index.saturating_sub(1));
@@ -1190,7 +1347,10 @@ impl App {
                     self.start(Task::Access, Work::SetReadOnly(false), "Allowing writes…");
                 }
             }
-            Some(Popup::Actions(picker, _)) => {
+            Some(Popup::PastQueries(..)) if matches!(key.code, KeyCode::Tab | KeyCode::Delete) => {
+                self.change_past_query(key.code == KeyCode::Delete);
+            }
+            Some(Popup::Actions(picker, _) | Popup::PastQueries(picker, _)) => {
                 let picked = picker.key(key);
                 self.picked(picked);
             }
@@ -1201,10 +1361,17 @@ impl App {
         if picked == Picked::Nothing {
             return;
         }
-        if let Some(Popup::Actions(_, actions)) = self.popup.take()
-            && let Picked::Item(i) = picked
-        {
-            self.act(actions[i]);
+        let popup = self.popup.take();
+        let Picked::Item(i) = picked else {
+            return;
+        };
+        match popup {
+            Some(Popup::Actions(_, actions)) => self.act(actions[i]),
+            Some(Popup::PastQueries(_, entries)) => {
+                self.append_to_editor(&entries[i].text);
+                self.status = "Query added to the editor. Ctrl+Z removes it.".into();
+            }
+            _ => {}
         }
     }
     fn filter_action(&mut self, action: FilterAction) {
@@ -1357,7 +1524,7 @@ impl App {
                     let action = form.click(point);
                     self.filter_action(action);
                 }
-                Popup::Actions(picker, _) => {
+                Popup::Actions(picker, _) | Popup::PastQueries(picker, _) => {
                     let picked = picker.mouse(mouse);
                     self.picked(picked);
                 }
@@ -1487,7 +1654,9 @@ impl App {
             Some(Popup::Value(viewer) | Popup::Row(viewer)) => viewer.draw(frame, area),
             Some(Popup::Filters(form)) => form.draw(frame, area),
             Some(Popup::AllowWrites(confirm)) => confirm.draw(frame, area),
-            Some(Popup::Actions(picker, _)) => picker.draw(frame, area),
+            Some(Popup::Actions(picker, _) | Popup::PastQueries(picker, _)) => {
+                picker.draw(frame, area);
+            }
             None => {}
         }
         if let Some(help) = &mut self.help {
@@ -1745,4 +1914,31 @@ fn literal_pattern(text: &str) -> String {
         escape.into_iter().chain([c])
     });
     "(?i)".chars().chain(escaped).collect()
+}
+fn past_items(entries: &[Entry]) -> Vec<Item> {
+    // The list shows one line, so the start of a long script is enough.
+    let start = |text: &str| text.chars().take(300).collect::<String>();
+    let item = |entry: &Entry| Item {
+        label: format!(
+            "{}{}",
+            if entry.pinned { "★ " } else { "" },
+            start(entry.text.trim_start())
+        ),
+        detail: format!(
+            "{}{} ms · {}",
+            if entry.ok { "" } else { "failed · " },
+            entry.ms,
+            entry.age()
+        ),
+        body: entry.text.clone(),
+    };
+    entries.iter().map(item).collect()
+}
+/// The SQL editor, with the cursor after the text.
+fn editor(text: &str) -> TextArea<'static> {
+    let mut area = TextArea::from(text.split('\n').map(ToOwned::to_owned));
+    area.set_cursor_line_style(Style::default());
+    area.move_cursor(CursorMove::Bottom);
+    area.move_cursor(CursorMove::End);
+    area
 }
