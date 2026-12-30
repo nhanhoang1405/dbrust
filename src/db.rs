@@ -348,6 +348,9 @@ macro_rules! run {
                     if batch.len() >= BATCH || now >= flush_at {
                         flush(sink, &mut batch, skipped);
                         flush_at = now + FLUSH_EVERY;
+                        // A fast stream never waits, which would keep a cancel request or
+                        // quitting from being noticed.
+                        tokio::task::yield_now().await;
                     }
                 }
             }

@@ -1132,4 +1132,49 @@ mod tests {
         assert_eq!(value.rows[0][1], "1");
         db.execute("DEL dbrust:guard").await.unwrap();
     }
+    /// Rows that arrive faster than they are read must not hold back a cancel request.
+    async fn cancels_a_fast_stream(url: &str, query: &str) {
+        let mut session = Session::connect(url, false).await.unwrap();
+        let (cancel, signal) = cancellation();
+        let work = Work::Script {
+            text: query.into(),
+            ranges: sql::statements(query, session.dialect()),
+        };
+        let mut asked = false;
+        let mut received = 0;
+        let report = session
+            .perform(work, signal, &mut |event| match event {
+                Event::Rows(rows) => {
+                    received = rows.len() as u64;
+                    if !asked {
+                        asked = true;
+                        cancel.request();
+                    }
+                }
+                Event::Skipped(rows) => received = rows,
+                _ => {}
+            })
+            .await;
+        assert!(report.cancelled, "read {received} rows to the end");
+        assert_eq!(session.execute("SELECT 7").await.unwrap().rows[0][0], "7");
+    }
+    #[tokio::test]
+    async fn sqlite_cancels_a_fast_stream() {
+        let query = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 3000000) SELECT i FROM n";
+        cancels_a_fast_stream("sqlite::memory:", query).await;
+    }
+    #[tokio::test]
+    #[ignore = "requires a running PostgreSQL server"]
+    async fn postgres_cancels_a_fast_stream() {
+        let url = std::env::var("DBRUST_TEST_POSTGRES_URL").expect("Set DBRUST_TEST_POSTGRES_URL");
+        let query = "SELECT i FROM generate_series(1, 3000000) i";
+        cancels_a_fast_stream(&url, query).await;
+    }
+    #[tokio::test]
+    #[ignore = "requires a running MySQL server"]
+    async fn mysql_cancels_a_fast_stream() {
+        let url = std::env::var("DBRUST_TEST_MYSQL_URL").expect("Set DBRUST_TEST_MYSQL_URL");
+        let query = "WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < 999) SELECT x.i FROM n x, n y, n z WHERE z.i < 5";
+        cancels_a_fast_stream(&url, query).await;
+    }
 }

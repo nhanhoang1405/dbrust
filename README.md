@@ -223,7 +223,7 @@ python3 scripts/smoke_tui.py
 
 The Python smoke test uses a real Unix pseudo-terminal, an isolated config directory, and SQLite in memory. It exercises connection entry, bracketed paste, multiline SQL execution, function keys, history creation, CSV export, saved editor text, and clean exit.
 
-Twenty-one server integration tests are explicitly ignored in the default run. Run them against dedicated test databases:
+Twenty-three server integration tests are explicitly ignored in the default run. Run them against dedicated test databases:
 
 ```sh
 DBRUST_TEST_POSTGRES_URL='postgres://user:password@localhost/testdb' \
