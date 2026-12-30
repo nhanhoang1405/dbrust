@@ -185,7 +185,9 @@ Planned work is listed in [docs/roadmap.md](docs/roadmap.md).
 ## Code layout
 
 - `src/main.rs`: terminal lifecycle and event loop.
-- `src/app.rs`: screens, focus, editor, scrolling, mouse hit testing, background operations, and UI tests.
+- `src/app/mod.rs`: application shell: input routing, background work, and layout.
+- `src/app/form.rs`, `tables.rs`, `redis_panel.rs`, `grid.rs`, `popups.rs`: connection form, table list, Redis screens, result grid, and popups.
+- `src/app/ui.rs`: colors and shared widgets. `src/app/tests.rs`: screen tests.
 - `src/connection.rs`: URL construction, credential removal, and history persistence.
 - `src/db.rs`: native database connections, schema listing, query streaming, value rendering, and integration tests.
 - `src/schema.rs`: driver-specific columns, indexes, foreign keys, and definitions.

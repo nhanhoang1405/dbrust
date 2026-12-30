@@ -1,0 +1,643 @@
+//! Tests that drive whole screens through keys, mouse events, and rendering.
+
+use super::{form::Mode, *};
+use crate::db::{Cell, ColumnInfo};
+fn redis(a: &mut App) -> &mut RedisPanel {
+    a.redis.as_mut().expect("connected to Redis")
+}
+fn press(a: &mut App, code: KeyCode) {
+    a.key(KeyEvent::new(code, M::NONE));
+}
+fn app() -> App {
+    App::new(History::default())
+}
+#[test]
+fn keyboard_focus_and_scrolling_are_distinct() {
+    let mut a = app();
+    a.connecting = false;
+    a.focus = Focus::Results;
+    a.grid.area = Rect::new(0, 0, 30, 6);
+    a.grid.result.columns = vec!["a".into(), "b".into(), "c".into()];
+    a.grid.result.rows = vec![vec!["v".into(); 3]; 100];
+    a.key(KeyEvent::new(KeyCode::Down, M::SHIFT));
+    assert_eq!(a.grid.y, 1);
+    assert_eq!(a.grid.row, 0);
+    a.key(KeyEvent::new(KeyCode::Down, M::CONTROL));
+    assert_eq!(a.grid.y, 11);
+    a.key(KeyEvent::new(KeyCode::Right, M::ALT));
+    assert_eq!(a.grid.x, 10);
+    a.key(KeyEvent::new(KeyCode::Tab, M::NONE));
+    assert_eq!(a.focus, Focus::Browser);
+    a.key(KeyEvent::new(KeyCode::BackTab, M::SHIFT));
+    assert_eq!(a.focus, Focus::Results);
+}
+#[test]
+fn mouse_scrolls_under_pointer_and_selects_cells() {
+    let mut a = app();
+    a.connecting = false;
+    a.panes[2] = Rect::new(10, 10, 30, 10);
+    a.grid.area = Rect::new(11, 11, 27, 7);
+    a.grid.result.columns = vec!["a".into(), "b".into()];
+    a.grid.result.rows = vec![vec!["v".into(); 2]; 100];
+    a.mouse(MouseEvent {
+        kind: MouseEventKind::ScrollDown,
+        column: 15,
+        row: 15,
+        modifiers: M::NONE,
+    });
+    assert_eq!(a.grid.y, 3);
+    a.mouse(MouseEvent {
+        kind: MouseEventKind::ScrollDown,
+        column: 15,
+        row: 15,
+        modifiers: M::SHIFT,
+    });
+    assert_eq!(a.grid.x, 3);
+    a.mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: 15,
+        row: 13,
+        modifiers: M::NONE,
+    });
+    assert_eq!(a.grid.row, 4);
+    assert_eq!(a.focus, Focus::Results);
+}
+#[test]
+fn workbench_footer_and_panel_edges_follow_status() {
+    for width in [55, 80, 100, 120] {
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(width, 40)).unwrap();
+        let mut a = app();
+        a.connecting = false;
+        a.status.clear();
+        terminal.draw(|f| a.draw(f)).unwrap();
+        let buffer = terminal.backend().buffer();
+        assert_eq!(a.panes[0].y, 0);
+        assert_eq!(a.panes[1].y, 0);
+        assert_eq!(a.panes[0].bottom(), a.buttons[0].y);
+        assert_eq!(a.panes[2].bottom(), a.buttons[0].y);
+        assert_eq!(a.buttons[3].right(), width);
+        assert_eq!(a.buttons[3].bottom(), 40);
+        let footer = a.buttons[0].y;
+        let hint_rows: Vec<_> = (footer..40)
+            .filter(|&y| (0..a.buttons[0].x).any(|x| buffer[(x, y)].symbol() != " "))
+            .collect();
+        assert_eq!(hint_rows, [footer, footer + 1]);
+        let captions = ["F5 Run", "F2 Connections", "F3 Refresh", "F1 Help"];
+        for (button, caption) in a.buttons.iter().zip(captions) {
+            let text: String = (button.x + 1..button.right() - 1)
+                .map(|x| buffer[(x, button.y + 1)].symbol())
+                .collect();
+            assert_eq!(text.trim(), caption, "footer at width {width}");
+            assert_eq!(text.trim_start().len(), text.trim_end().len());
+        }
+        a.status = "Working status".into();
+        terminal.draw(|f| a.draw(f)).unwrap();
+        assert_eq!(a.panes[0].bottom(), a.buttons[0].y - 2);
+        assert_eq!(a.panes[2].bottom(), a.buttons[0].y - 2);
+
+        a.key(KeyEvent::new(KeyCode::Esc, M::NONE));
+        a.redis = Some(RedisPanel::default());
+        terminal.draw(|f| a.draw(f)).unwrap();
+        assert_eq!(a.panes[0].bottom(), a.buttons[0].y);
+        assert_eq!(a.panes[2].bottom(), a.buttons[0].y);
+    }
+}
+#[test]
+fn all_screens_render_at_supported_sizes() {
+    for (w, h) in [(100, 40), (55, 26), (20, 8)] {
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
+        let mut a = app();
+        for mode in [Mode::Url, Mode::Manual, Mode::History, Mode::Password] {
+            a.form.set_mode(mode);
+            terminal.draw(|f| a.draw(f)).unwrap();
+            assert_eq!(terminal.backend().buffer()[(0, 0)].bg, Color::Reset);
+        }
+        a.connecting = false;
+        terminal.draw(|f| a.draw(f)).unwrap();
+        a.help = Some(Help::default());
+        terminal.draw(|f| a.draw(f)).unwrap();
+    }
+}
+#[test]
+fn null_is_distinguishable_from_the_text_null() {
+    let mut a = app();
+    a.connecting = false;
+    a.focus = Focus::Results;
+    a.grid.result = QueryResult {
+        columns: vec![ColumnInfo {
+            name: "note".into(),
+            type_name: "TEXT".into(),
+        }],
+        rows: vec![vec![Cell::Null], vec!["NULL".into()], vec!["x".into()]],
+        ..Default::default()
+    };
+    a.grid.row = 2;
+    let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(100, 40)).unwrap();
+    let screen = |terminal: &Terminal<ratatui::backend::TestBackend>| {
+        let buffer = terminal.backend().buffer();
+        (0..40)
+            .map(|y| {
+                (0..100)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    terminal.draw(|f| a.draw(f)).unwrap();
+    let buffer = terminal.backend().buffer();
+    let first = &buffer[(a.grid.area.x, a.grid.area.y + 1)];
+    let second = &buffer[(a.grid.area.x, a.grid.area.y + 2)];
+    assert_eq!((first.symbol(), second.symbol()), ("N", "N"));
+    assert!(first.modifier.contains(Modifier::ITALIC));
+    assert!(!second.modifier.contains(Modifier::ITALIC));
+    a.grid.row = 0;
+    terminal.draw(|f| a.draw(f)).unwrap();
+    assert!(screen(&terminal).contains("Cell [1, 1] TEXT is NULL"));
+    a.grid.row = 1;
+    terminal.draw(|f| a.draw(f)).unwrap();
+    assert!(screen(&terminal).contains("Cell [2, 1] TEXT: NULL"));
+}
+#[test]
+fn mouse_places_editor_cursor_after_unicode_and_scroll() {
+    let mut a = app();
+    a.connecting = false;
+    a.editor = input("hello 世界", false);
+    let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(100, 40)).unwrap();
+    terminal.draw(|f| a.draw(f)).unwrap();
+    a.mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: a.panes[1].x + 9,
+        row: a.panes[1].y + 1,
+        modifiers: M::NONE,
+    });
+    assert_eq!(a.editor.cursor().1, 7);
+    assert_eq!(a.focus, Focus::Editor);
+}
+#[tokio::test]
+async fn startup_query_preview_and_history_reconnect() {
+    let path = std::env::temp_dir().join(format!(
+        "dbrust-app-{}.json",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let mut a = App::new(History::load_from(path.clone()).unwrap());
+    a.paste("sqlite::memory:");
+    a.key(KeyEvent::new(KeyCode::Enter, M::NONE));
+    wait_for_work(&mut a).await;
+    assert!(!a.connecting, "{}", a.status);
+    assert!(a.status.is_empty(), "{}", a.status);
+    a.editor = input(
+        "CREATE TABLE demo (id INTEGER); INSERT INTO demo VALUES (123); SELECT * FROM demo;",
+        false,
+    );
+    a.key(KeyEvent::new(KeyCode::F(5), M::NONE));
+    wait_for_work(&mut a).await;
+    assert_eq!(a.grid.result.rows[0][0], "123");
+    a.refresh(false);
+    wait_for_work(&mut a).await;
+    assert_eq!(a.tables.tables[0].name, "demo");
+    a.focus = Focus::Browser;
+    a.key(KeyEvent::new(KeyCode::Enter, M::NONE));
+    wait_for_work(&mut a).await;
+    assert!(a.editor.lines()[0].contains("CREATE TABLE demo"));
+    assert_eq!(a.focus, Focus::Results);
+    assert_eq!(a.grid.result.rows[0][0], "123");
+    let mut b = App::new(History::load_from(path.clone()).unwrap());
+    assert!(b.form.mode == Mode::History);
+    b.key(KeyEvent::new(KeyCode::Enter, M::NONE));
+    wait_for_work(&mut b).await;
+    assert!(!b.connecting, "{}", b.status);
+    std::fs::remove_file(path).unwrap();
+}
+async fn sqlite_app(setup: &str) -> App {
+    let mut db = Database::connect("sqlite::memory:").await.unwrap();
+    db.execute(setup).await.unwrap();
+    let mut a = app();
+    a.connecting = false;
+    a.tables = TableBrowser::new(db.tables().await.unwrap());
+    a.db = Some(Arc::new(Mutex::new(db)));
+    a
+}
+fn screen(a: &mut App, width: u16, height: u16) -> String {
+    let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
+    terminal.draw(|f| a.draw(f)).unwrap();
+    let buffer = terminal.backend().buffer();
+    (0..height)
+        .map(|y| {
+            (0..width)
+                .map(|x| buffer[(x, y)].symbol())
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+#[tokio::test]
+async fn previews_leave_the_editor_alone() {
+    let mut a = sqlite_app("CREATE TABLE t(id INTEGER); INSERT INTO t VALUES (7)").await;
+    a.editor = input("SELECT unsaved", false);
+    a.focus = Focus::Browser;
+    a.key(KeyEvent::new(KeyCode::Enter, M::NONE));
+    assert_eq!(a.focus, Focus::Results);
+    wait_for_work(&mut a).await;
+    assert_eq!(a.grid.result.rows[0][0], "7");
+    assert_eq!(a.editor.lines(), ["SELECT unsaved"]);
+    a.focus = Focus::Browser;
+    a.key(KeyEvent::new(KeyCode::Char('e'), M::NONE));
+    assert_eq!(a.focus, Focus::Editor);
+    assert_eq!(
+        a.editor.lines(),
+        ["SELECT unsaved", "", "SELECT * FROM \"t\" LIMIT 1000;"]
+    );
+    a.key(KeyEvent::new(KeyCode::Char('z'), M::CONTROL));
+    assert_eq!(a.editor.lines(), ["SELECT unsaved"]);
+}
+#[tokio::test]
+async fn finishing_a_query_keeps_focus_in_the_editor() {
+    let mut a = sqlite_app("CREATE TABLE t(id INTEGER)").await;
+    a.focus = Focus::Editor;
+    a.editor = input("SELECT 1", false);
+    a.key(KeyEvent::new(KeyCode::F(5), M::NONE));
+    wait_for_work(&mut a).await;
+    a.editor.move_cursor(CursorMove::End);
+    a.key(KeyEvent::new(KeyCode::Char('2'), M::NONE));
+    assert_eq!(a.focus, Focus::Editor);
+    assert_eq!(a.tables.view, TableView::Records);
+    assert_eq!(a.editor.lines(), ["SELECT 12"]);
+}
+#[tokio::test]
+async fn a_failed_query_replaces_old_results_with_its_error() {
+    let mut a = sqlite_app("CREATE TABLE t(id INTEGER)").await;
+    a.editor = input("SELECT 'old' AS stale", false);
+    a.run_query();
+    wait_for_work(&mut a).await;
+    a.editor = input("SELECT * FROM nope", false);
+    a.run_query();
+    wait_for_work(&mut a).await;
+    assert!(a.grid.result.rows.is_empty() && a.grid.result.columns.is_empty());
+    let text = screen(&mut a, 100, 40);
+    assert!(text.contains("no such table: nope") && !text.contains("stale"));
+    a.focus = Focus::Results;
+    a.key(KeyEvent::new(KeyCode::Char('c'), M::CONTROL));
+    assert!(a.clipboard.paste().unwrap().contains("no such table"));
+    a.editor = input("SELECT 5", false);
+    a.run_query();
+    wait_for_work(&mut a).await;
+    assert!(a.grid.error.is_none());
+    assert_eq!(a.grid.result.rows[0][0], "5");
+}
+#[test]
+fn every_help_line_can_be_reached() {
+    for (width, height) in [(55, 26), (80, 30), (120, 50)] {
+        let mut a = app();
+        a.key(KeyEvent::new(KeyCode::F(1), M::NONE));
+        let first = screen(&mut a, width, height);
+        assert!(first.contains("Everywhere"));
+        a.key(KeyEvent::new(KeyCode::End, M::NONE));
+        let last = screen(&mut a, width, height);
+        assert!(last.contains("Never saved; asked for again"));
+    }
+}
+async fn wait_for_work(a: &mut App) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while a.busy {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            a.poll();
+        }
+    })
+    .await
+    .unwrap();
+}
+#[tokio::test]
+async fn schema_tabs_mouse_clicks_and_editor_do_not_conflict() {
+    let mut a = app();
+    a.db = Some(Arc::new(Mutex::new(
+        Database::connect("sqlite::memory:").await.unwrap(),
+    )));
+    a.db.as_ref()
+        .unwrap()
+        .lock()
+        .await
+        .execute("CREATE TABLE test (id INTEGER PRIMARY KEY, name TEXT DEFAULT 'x')")
+        .await
+        .unwrap();
+    a.connecting = false;
+    a.tables = TableBrowser::new(vec![TableName {
+        schema: String::new(),
+        name: "test".into(),
+    }]);
+    let editor = a.editor.lines().to_vec();
+    a.key(KeyEvent::new(KeyCode::F(6), M::NONE));
+    wait_for_work(&mut a).await;
+    assert_eq!(a.tables.view, TableView::Columns);
+    assert_eq!(a.grid.result.rows.len(), 2);
+    assert_eq!(a.editor.lines(), editor);
+    let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(100, 40)).unwrap();
+    terminal.draw(|f| a.draw(f)).unwrap();
+    let tab = a.tables.tabs[4];
+    a.mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: tab.x,
+        row: tab.y,
+        modifiers: M::NONE,
+    });
+    wait_for_work(&mut a).await;
+    assert_eq!(a.tables.view, TableView::Definition);
+    assert!(a.grid.result.rows[0][2].as_str().contains("CREATE TABLE"));
+    a.focus = Focus::Results;
+    a.grid.col = 2;
+    a.key(KeyEvent::new(KeyCode::Enter, M::NONE));
+    assert!(matches!(&a.popup, Some(Popup::Value(v)) if v.text.contains("CREATE TABLE")));
+    a.key(KeyEvent::new(KeyCode::Esc, M::NONE));
+    assert!(a.popup.is_none());
+    a.focus = Focus::Editor;
+    a.key(KeyEvent::new(KeyCode::Char('2'), M::NONE));
+    assert_eq!(a.tables.view, TableView::Definition);
+    for _ in 0..12 {
+        a.key(KeyEvent::new(KeyCode::Tab, M::NONE));
+    }
+}
+#[test]
+fn cancelled_redis_filter_does_not_apply_and_wheel_keeps_y() {
+    let mut a = app();
+    a.connecting = false;
+    a.redis = Some(RedisPanel::default());
+    redis(&mut a).filter.pattern = "users:*".into();
+    a.key(KeyEvent::new(KeyCode::F(4), M::NONE));
+    a.paste("other:*");
+    a.key(KeyEvent::new(KeyCode::Esc, M::NONE));
+    assert_eq!(redis(&mut a).filter.pattern, "users:*");
+    a.panes[2] = Rect::new(10, 10, 30, 10);
+    a.grid.area = Rect::new(11, 11, 27, 7);
+    a.grid.result.columns = vec!["x".into(); 4];
+    a.grid.result.rows = vec![vec!["v".into(); 4]; 100];
+    a.grid.y = 5;
+    a.mouse(MouseEvent {
+        kind: MouseEventKind::ScrollDown,
+        column: 15,
+        row: 15,
+        modifiers: M::SHIFT,
+    });
+    assert_eq!(a.grid.y, 5);
+    assert_eq!(a.grid.x, 3);
+    a.mouse(MouseEvent {
+        kind: MouseEventKind::ScrollUp,
+        column: 15,
+        row: 15,
+        modifiers: M::SHIFT,
+    });
+    assert_eq!(a.grid.x, 0);
+    assert_eq!(a.grid.y, 5);
+}
+#[tokio::test]
+#[ignore = "requires DBRUST_TEST_REDIS_URL"]
+async fn redis_app_connect_filter_inspect_and_history() {
+    let url = std::env::var("DBRUST_TEST_REDIS_URL").unwrap();
+    let path = std::env::temp_dir().join(format!("dbrust-redis-app-{}.json", std::process::id()));
+    let mut a = App::new(History::load_from(path.clone()).unwrap());
+    a.form.set_mode(Mode::Url);
+    a.paste(&url);
+    a.connect().unwrap();
+    wait_for_work(&mut a).await;
+    assert!(a.redis.is_some(), "{}", a.status);
+    assert_eq!(a.editor.lines()[0], "PING");
+    a.editor = input("SET app:test:json '{\"x\":42}'", false);
+    a.run_query();
+    wait_for_work(&mut a).await;
+    assert_eq!(a.grid.result.rows[0][1], "OK");
+    redis(&mut a).filter.pattern = "app:test:*".into();
+    a.refresh(false);
+    wait_for_work(&mut a).await;
+    for _ in 0..40 {
+        if redis(&mut a).snapshot().complete {
+            break;
+        }
+        a.refresh(false);
+        wait_for_work(&mut a).await;
+    }
+    assert_eq!(redis(&mut a).snapshot().keys.len(), 1);
+    a.preview();
+    wait_for_work(&mut a).await;
+    assert!(screen(&mut a, 120, 40).contains("string · TTL"));
+    assert!(
+        a.grid
+            .result
+            .rows
+            .iter()
+            .any(|r| r[0].as_str().contains("42"))
+    );
+    let history = History::load_from(path.clone()).unwrap();
+    assert_eq!(history.entries.len(), 1);
+    a.db.as_ref()
+        .unwrap()
+        .lock()
+        .await
+        .execute("DEL app:test:json")
+        .await
+        .unwrap();
+    std::fs::remove_file(path).unwrap();
+}
+#[test]
+fn redis_advanced_filter_form_and_value_search() {
+    fn find(a: &mut App, query: &str) {
+        press(a, KeyCode::F(9));
+        a.key(KeyEvent::new(KeyCode::Char('a'), M::CONTROL));
+        press(a, KeyCode::Backspace);
+        a.paste(query);
+        press(a, KeyCode::Enter);
+    }
+    let mut a = app();
+    a.connecting = false;
+    a.redis = Some(RedisPanel::default());
+    press(&mut a, KeyCode::F(4));
+    a.key(KeyEvent::new(KeyCode::Char('a'), M::CONTROL));
+    a.paste("users:*");
+    press(&mut a, KeyCode::Tab);
+    press(&mut a, KeyCode::Right); // string
+    press(&mut a, KeyCode::Tab);
+    press(&mut a, KeyCode::Right); // no expiry
+    press(&mut a, KeyCode::Tab);
+    a.paste("10");
+    press(&mut a, KeyCode::Enter);
+    assert!(a.popup.is_some());
+    assert!(a.status.contains("TTL bounds"));
+    press(&mut a, KeyCode::Backspace);
+    press(&mut a, KeyCode::Backspace);
+    press(&mut a, KeyCode::Enter);
+    assert!(a.popup.is_none());
+    let filter = &redis(&mut a).filter;
+    assert_eq!(filter.pattern, "users:*");
+    assert_eq!(filter.kind, "string");
+    assert_eq!(
+        filter.expiry,
+        crate::redis_browser::ExpiryFilter::Persistent
+    );
+    a.grid.result = QueryResult {
+        columns: vec!["field".into(), "value".into()],
+        rows: vec![
+            vec!["name".into(), "Alice".into()],
+            vec!["city".into(), "Berlin".into()],
+        ],
+        ..Default::default()
+    };
+    find(&mut a, "alice");
+    assert_eq!(a.grid.result.rows.len(), 1);
+    assert_eq!(a.grid.result.rows[0][0], "name");
+    find(&mut a, "Berlin");
+    assert_eq!(a.grid.result.rows[0][0], "city");
+    find(&mut a, "");
+    assert_eq!(a.grid.result.rows.len(), 2);
+}
+#[test]
+fn redis_screen_tree_mouse_and_empty_states_render() {
+    let mut a = app();
+    a.connecting = false;
+    a.focus = Focus::Browser;
+    a.redis = Some(RedisPanel::new(BrowserSnapshot {
+        keys: vec![crate::redis_browser::KeyMeta {
+            label: "\"users:alice\"".into(),
+            name: "users:alice".into(),
+            kind: "hash".into(),
+            ttl_ms: -1,
+        }],
+        total: Some(1),
+        complete: true,
+        ..Default::default()
+    }));
+    let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(120, 40)).unwrap();
+    terminal.draw(|f| a.draw(f)).unwrap();
+    // The "F4 Filters" control sits below the three filter boxes.
+    a.mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: 1,
+        row: 3,
+        modifiers: M::NONE,
+    });
+    assert!(matches!(a.popup, Some(Popup::Filters(_))));
+    terminal.draw(|f| a.draw(f)).unwrap();
+    a.key(KeyEvent::new(KeyCode::Esc, M::NONE));
+    a.key(KeyEvent::new(KeyCode::F(6), M::NONE));
+    assert!(redis(&mut a).tree);
+    a.preview();
+    assert_eq!(redis(&mut a).namespace, "users:");
+    a.key(KeyEvent::new(KeyCode::Backspace, M::NONE));
+    assert!(redis(&mut a).namespace.is_empty());
+    for (w, h) in [(120, 40), (55, 26)] {
+        terminal = Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
+        terminal.draw(|f| a.draw(f)).unwrap();
+        press(&mut a, KeyCode::F(4));
+        terminal.draw(|f| a.draw(f)).unwrap();
+        press(&mut a, KeyCode::Esc);
+        redis(&mut a).set_snapshot(BrowserSnapshot::default());
+        terminal.draw(|f| a.draw(f)).unwrap();
+    }
+}
+#[test]
+fn ctrl_copy_paste_roundtrips_results_editor_and_filter_fields() {
+    let mut a = app();
+    a.connecting = false;
+    a.focus = Focus::Results;
+    a.grid.result = QueryResult {
+        columns: vec!["value".into()],
+        rows: vec![vec!["hello 🌍\nline2".into()]],
+        ..Default::default()
+    };
+    a.status = "Query completed.".into();
+    a.key(KeyEvent::new(KeyCode::Char('c'), M::CONTROL));
+    assert_eq!(a.status, "Query completed.");
+    a.focus = Focus::Editor;
+    a.editor = input("", false);
+    a.key(KeyEvent::new(KeyCode::Char('v'), M::CONTROL));
+    assert_eq!(a.editor.lines(), ["hello 🌍", "line2"]);
+    a.redis = Some(RedisPanel::default());
+    press(&mut a, KeyCode::F(4));
+    a.key(KeyEvent::new(KeyCode::Char('a'), M::CONTROL));
+    a.key(KeyEvent::new(KeyCode::Char('v'), M::CONTROL));
+    assert_eq!(a.active_text().unwrap().lines()[0], "hello 🌍line2");
+    a.popup = None;
+    a.focus = Focus::Results;
+    a.popup = Some(Popup::Value(Viewer::new("full detail".into())));
+    a.key(KeyEvent::new(KeyCode::Char('c'), M::CONTROL));
+    a.popup = None;
+    a.focus = Focus::Editor;
+    a.editor = input("", false);
+    a.key(KeyEvent::new(KeyCode::Char('v'), M::CONTROL));
+    assert_eq!(a.editor.lines()[0], "full detail");
+}
+#[test]
+fn editor_selection_is_copied_and_paste_is_undoable() {
+    let mut a = app();
+    a.connecting = false;
+    a.focus = Focus::Editor;
+    a.editor = input("hello world", false);
+    a.editor.move_cursor(CursorMove::Head);
+    a.editor.start_selection();
+    a.editor.move_cursor(CursorMove::Jump(0, 5));
+    a.key(KeyEvent::new(KeyCode::Char('c'), M::CONTROL));
+    assert_eq!(a.clipboard.paste().unwrap(), "hello");
+    a.editor = input("", false);
+    a.key(KeyEvent::new(KeyCode::Char('v'), M::CONTROL));
+    assert_eq!(a.editor.lines()[0], "hello");
+    a.key(KeyEvent::new(KeyCode::Char('z'), M::CONTROL));
+    assert_eq!(a.editor.lines()[0], "");
+}
+#[tokio::test]
+async fn sql_clipboard_copies_real_results_and_executes_pasted_query() {
+    let mut a = app();
+    a.connecting = false;
+    a.db = Some(Arc::new(Mutex::new(
+        Database::connect("sqlite::memory:").await.unwrap(),
+    )));
+    a.editor = input("SELECT 'SELECT 42 AS answer;' AS query_text;", false);
+    a.run_query();
+    wait_for_work(&mut a).await;
+    a.focus = Focus::Results;
+    a.key(KeyEvent::new(KeyCode::Char('c'), M::CONTROL));
+    assert_eq!(a.clipboard.paste().unwrap(), "SELECT 42 AS answer;");
+    a.focus = Focus::Editor;
+    a.key(KeyEvent::new(KeyCode::Char('a'), M::CONTROL));
+    a.key(KeyEvent::new(KeyCode::Char('v'), M::CONTROL));
+    assert_eq!(a.editor.lines()[0], "SELECT 42 AS answer;");
+    a.run_query();
+    wait_for_work(&mut a).await;
+    assert_eq!(a.grid.result.rows[0][0], "42");
+    a.focus = Focus::Browser;
+    a.tables = TableBrowser::new(vec![TableName {
+        schema: "public".into(),
+        name: "users".into(),
+    }]);
+    a.key(KeyEvent::new(KeyCode::Char('c'), M::CONTROL));
+    assert_eq!(a.clipboard.paste().unwrap(), "public.users");
+}
+#[tokio::test]
+async fn switching_from_redis_to_sql_clears_inspector_but_preserves_clipboard() {
+    let mut a = app();
+    a.redis = Some(RedisPanel::default());
+    a.active_object = "\"key\"".into();
+    a.show_result(QueryResult {
+        rows: [
+            ["Key", "key"],
+            ["Type", "string"],
+            ["TTL", "60 s"],
+            ["Length", "3"],
+            ["Value", "old"],
+        ]
+        .map(|row| row.map(Into::into).to_vec())
+        .to_vec(),
+        ..Default::default()
+    });
+    assert_eq!(a.result_text().unwrap(), "old");
+    a.clipboard.copy("SELECT 7;".into());
+    let db = Database::connect("sqlite::memory:").await.unwrap();
+    a.tx.send(Message::Connected(
+        Ok((db, vec![])),
+        SavedConnection::from_url("sqlite::memory:").unwrap(),
+    ))
+    .unwrap();
+    a.poll();
+    assert!(a.redis.is_none());
+    assert_eq!(a.result_text(), None);
+    assert_eq!(a.clipboard.paste().unwrap(), "SELECT 7;");
+}
