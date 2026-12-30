@@ -5,18 +5,40 @@ use serde::{Deserialize, Serialize};
 use std::{fs, path::PathBuf};
 use url::Url;
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SavedConnection {
+    /// Never contains the password.
     pub url: String,
     pub needs_password: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
+    #[serde(flatten)]
+    pub options: Options,
+}
+/// Choices the user makes for a saved connection.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct Options {
+    /// Connect read-only until writes are explicitly allowed.
+    pub production: bool,
+    /// Keep the password in the system keyring.
+    pub save_password: bool,
 }
 
 impl SavedConnection {
+    /// The name to show for this connection.
+    pub fn label(&self) -> &str {
+        if self.name.is_empty() {
+            &self.url
+        } else {
+            &self.name
+        }
+    }
     pub fn from_url(raw: &str) -> Result<Self> {
         if raw.starts_with("sqlite:") {
             return Ok(Self {
                 url: raw.into(),
-                needs_password: false,
+                ..Default::default()
             });
         }
         let mut url = Url::parse(raw).context("Invalid connection URL")?;
@@ -52,6 +74,7 @@ impl SavedConnection {
         Ok(Self {
             url: url.into(),
             needs_password: secret,
+            ..Default::default()
         })
     }
 
@@ -64,6 +87,27 @@ impl SavedConnection {
             .map_err(|_| anyhow::anyhow!("Invalid URL"))?;
         Ok(url.into())
     }
+}
+
+/// Whether traffic to this server stays on this machine.
+pub fn is_local(raw: &str) -> bool {
+    let Ok(url) = Url::parse(raw) else {
+        return true;
+    };
+    // A socket path can replace the host as a query parameter.
+    let socket = url
+        .query_pairs()
+        .any(|(k, v)| k == "socket" || (matches!(&*k, "host" | "hostaddr") && v.starts_with('/')));
+    let host = url.host_str().unwrap_or_default();
+    let host = host.trim_matches(['[', ']']);
+    socket
+        || raw.starts_with("sqlite:")
+        || host.is_empty()
+        || host.eq_ignore_ascii_case("localhost")
+        || host.to_ascii_lowercase().starts_with("%2f")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
 }
 
 pub fn manual_url(
@@ -178,7 +222,11 @@ impl History {
                 .and_then(|entry| {
                     let mut clean = SavedConnection::from_url(&entry.url)?;
                     clean.needs_password |= entry.needs_password;
-                    Ok(clean)
+                    Ok(SavedConnection {
+                        name: entry.name,
+                        options: entry.options,
+                        ..clean
+                    })
                 });
             match entry {
                 Ok(entry) => history.entries.push(entry),
@@ -208,10 +256,54 @@ impl History {
     fn aside(&self) -> PathBuf {
         self.path.with_extension("json.invalid")
     }
+    /// Finds a saved connection by its name or by its URL without the password.
+    pub fn find(&self, target: &str) -> Option<usize> {
+        self.entries
+            .iter()
+            .position(|e| !e.name.is_empty() && e.name == target)
+            .or_else(|| self.entries.iter().position(|e| e.url == target))
+    }
+    /// Adds what is already known about this server. Turning an option off needs an explicit
+    /// edit, so typing the URL of a production server never makes it writable.
+    pub fn merge(&self, mut entry: SavedConnection) -> SavedConnection {
+        if let Some(known) = self.entries.iter().find(|e| e.url == entry.url) {
+            if entry.name.is_empty() {
+                entry.name.clone_from(&known.name);
+            }
+            entry.options.production |= known.options.production;
+            entry.options.save_password |= known.options.save_password;
+        }
+        entry
+    }
+    /// Moves a used connection to the top. Only unnamed ones are ever dropped.
     pub fn remember(&mut self, entry: SavedConnection) -> Result<()> {
         self.entries.retain(|e| e.url != entry.url);
         self.entries.insert(0, entry);
-        self.entries.truncate(20);
+        let mut unnamed = 0;
+        self.entries.retain(|e| {
+            unnamed += usize::from(e.name.is_empty());
+            !e.name.is_empty() || unnamed <= 20
+        });
+        self.save()
+    }
+    pub fn replace(&mut self, index: usize, entry: SavedConnection) -> Result<()> {
+        if let Some(old) = self.entries.get_mut(index) {
+            *old = entry.clone();
+        }
+        let mut i = 0;
+        self.entries.retain(|e| {
+            i += 1;
+            i - 1 == index || e.url != entry.url
+        });
+        self.save()
+    }
+    pub fn remove(&mut self, index: usize) -> Result<()> {
+        if index < self.entries.len() {
+            self.entries.remove(index);
+        }
+        self.save()
+    }
+    fn save(&mut self) -> Result<()> {
         let parent = self.path.parent().context("Invalid history path")?;
         fs::create_dir_all(parent)?;
         if self.invalid_file {
@@ -321,6 +413,59 @@ mod tests {
         let aside = dir.join("connections.json.invalid");
         assert_eq!(fs::read_to_string(aside).unwrap(), "[{broken");
         fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn names_and_options_survive_reconnecting_by_url() {
+        let dir = std::env::temp_dir().join(format!("dbrust-names-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("connections.json");
+        // Files from before these options existed still load.
+        fs::write(
+            &path,
+            r#"[{"url":"postgres://u@db.example.com/app","needs_password":true}]"#,
+        )
+        .unwrap();
+        let mut history = History::load_from(path.clone()).unwrap();
+        let mut live = history.entries[0].clone();
+        assert_eq!(live.options, Options::default());
+        live.name = "live".into();
+        live.options.production = true;
+        history.replace(0, live.clone()).unwrap();
+
+        let typed = SavedConnection::from_url("postgres://u:p@db.example.com/app").unwrap();
+        assert_eq!(history.merge(typed), live);
+        for i in 0..30 {
+            let entry = SavedConnection::from_url(&format!("sqlite:{i}.db")).unwrap();
+            history.remember(entry).unwrap();
+        }
+        let mut history = History::load_from(path).unwrap();
+        assert_eq!(history.entries.len(), 21);
+        let index = history.find("live").unwrap();
+        assert_eq!(history.entries[index], live);
+        history.remove(index).unwrap();
+        assert_eq!(history.find("live"), None);
+        fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn only_traffic_that_leaves_the_machine_is_remote() {
+        for local in [
+            "sqlite:x.db",
+            "postgres://u@localhost/db",
+            "postgres://u@127.0.0.1:55/db",
+            "postgres://u@[::1]/db",
+            "postgres://u@%2Fvar%2Frun%2Fpostgresql/db",
+            "postgres:///db?host=/var/run/postgresql",
+            "mysql://u@db/x?socket=/run/mysqld.sock",
+        ] {
+            assert!(is_local(local), "{local}");
+        }
+        for remote in [
+            "postgres://u@db.example.com/db",
+            "redis://10.0.0.5:6379/0",
+            "mysql://u@localhost.example.com/db",
+        ] {
+            assert!(!is_local(remote), "{remote}");
+        }
     }
     #[test]
     fn literal_percent_and_ipv6_are_preserved() {

@@ -1,6 +1,6 @@
-//! Scrollable popups: the full-value viewer and the help.
+//! Popups: the full-value viewer, confirmations, and the help.
 
-use super::ui::{ACCENT, centered, muted, panel};
+use super::ui::{ACCENT, centered, muted, panel, warning};
 use crossterm::event::{KeyCode, KeyEvent, MouseEvent, MouseEventKind};
 use ratatui::{prelude::*, widgets::*};
 use unicode_width::UnicodeWidthStr;
@@ -87,6 +87,40 @@ impl Viewer {
 }
 
 type HelpSection = (&'static str, &'static [(&'static str, &'static str)]);
+/// Asks before doing something that cannot be undone or that removes a safeguard.
+pub struct Confirm {
+    title: String,
+    text: String,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Answer {
+    Yes,
+    No,
+}
+impl Confirm {
+    pub fn new(title: impl Into<String>, text: impl Into<String>) -> Self {
+        Self {
+            title: title.into(),
+            text: text.into(),
+        }
+    }
+    pub fn key(&self, key: KeyEvent) -> Option<Answer> {
+        match key.code {
+            KeyCode::Enter => Some(Answer::Yes),
+            KeyCode::Esc => Some(Answer::No),
+            _ => None,
+        }
+    }
+    pub fn draw(&self, frame: &mut Frame, area: Rect) {
+        let popup = centered(area, 60, 7);
+        frame.render_widget(Clear, popup);
+        let block = panel(&format!(" {} ", self.title), true)
+            .title_bottom(Line::from(" Enter yes · Esc no ").style(warning()));
+        let text = Paragraph::new(self.text.as_str()).wrap(Wrap { trim: true });
+        frame.render_widget(text.block(block.padding(Padding::uniform(1))), popup);
+    }
+}
+
 pub const HELP: &[HelpSection] = &[
     (
         "Everywhere",
@@ -95,6 +129,7 @@ pub const HELP: &[HelpSection] = &[
             ("F5 / Ctrl+Enter", "Run the editor"),
             ("Esc", "Cancel (twice: drop connection)"),
             ("F2", "Connections"),
+            ("Alt+W", "Allow or block writes"),
             ("F3", "Refresh tables or scan keys"),
             ("Ctrl+C / Ctrl+V", "Copy / paste"),
             ("Shift+arrows", "Scroll by 1"),
@@ -140,7 +175,8 @@ pub const HELP: &[HelpSection] = &[
         &[
             ("Writes", "SQL runs exactly as written"),
             ("Limit", "The grid keeps 10,000 rows"),
-            ("Passwords", "Never saved; asked for again"),
+            ("Production", "Blocks writes; Alt+W allows them"),
+            ("Passwords", "Only saved in the system keyring"),
         ],
     ),
 ];

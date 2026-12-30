@@ -14,15 +14,16 @@ use crate::{
     db::{Event, QueryResult, TableName},
     redis_browser::{BrowserEntry, BrowserSnapshot, KeyFilter},
     schema::TableView,
+    secrets::Keyring,
     session::{self, Cancel, Output, Report, Session, Transaction, Work},
 };
-use anyhow::{Result, anyhow};
+use anyhow::Result;
 use crossterm::event::{
     KeyCode, KeyEvent, KeyModifiers as M, MouseButton, MouseEvent, MouseEventKind,
 };
-use form::{ConnectionForm, FormAction};
+use form::{ConnectionForm, FormAction, Request};
 use grid::Grid;
-use popups::{Help, Viewer};
+use popups::{Answer, Confirm, Help, Viewer};
 use ratatui::{prelude::*, widgets::*};
 use ratatui_textarea::{CursorMove, TextArea};
 use redis_panel::{Control, FilterAction, FilterForm, RedisPanel};
@@ -32,14 +33,20 @@ use tokio::sync::{Mutex, mpsc};
 use ui::{ACCENT, button, centered, click_text, field, input, muted, panel, selected_text};
 
 enum Message {
-    Connected(Result<Connected>, SavedConnection),
+    Connected(Result<Connected, ConnectError>, SavedConnection),
     Event(Event),
     Finished(Report),
+    Notice(String),
 }
 struct Connected {
     session: Session,
     tables: Vec<TableName>,
     snapshot: BrowserSnapshot,
+}
+enum ConnectError {
+    Failed(String),
+    /// The user has to type the password.
+    NeedsPassword(String),
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Task {
@@ -47,6 +54,8 @@ enum Task {
     /// Fills the results panel.
     Query,
     Tables,
+    /// Allows or blocks writes.
+    Access,
 }
 /// The one piece of background work that can run at a time.
 struct Job {
@@ -71,6 +80,7 @@ enum Popup {
     Value(Viewer),
     Filters(Box<FilterForm>),
     Find(Box<TextArea<'static>>),
+    AllowWrites(Confirm),
 }
 
 pub struct App {
@@ -80,8 +90,9 @@ pub struct App {
     /// The connection screen is open.
     connecting: bool,
     session: Option<Arc<Mutex<Session>>>,
-    transaction: Transaction,
-    label: String,
+    state: session::State,
+    connection: SavedConnection,
+    keyring: Keyring,
     focus: Focus,
     tables: TableBrowser,
     /// Present while connected to a Redis-compatible server, in place of `tables`.
@@ -114,8 +125,12 @@ impl App {
             form,
             connecting: true,
             session: None,
-            transaction: Transaction::None,
-            label: String::new(),
+            state: session::State::default(),
+            connection: SavedConnection::default(),
+            #[cfg(not(test))]
+            keyring: Keyring::System,
+            #[cfg(test)]
+            keyring: Keyring::Memory(Default::default()),
             focus: Focus::Editor,
             tables: TableBrowser::default(),
             redis: None,
@@ -132,6 +147,23 @@ impl App {
             panes: [Rect::default(); 3],
             buttons: [Rect::default(); 4],
         }
+    }
+    /// Connects to a saved name or a URL given on the command line.
+    pub fn open(&mut self, target: &str) {
+        let known = self.history.find(target).or_else(|| {
+            let typed = SavedConnection::from_url(target).ok()?;
+            let index = self.history.find(&typed.url)?;
+            (!typed.needs_password).then_some(index)
+        });
+        self.form = match known {
+            Some(index) => ConnectionForm::with_saved(index),
+            None if target.contains(':') => ConnectionForm::with_url(target),
+            None => {
+                self.status = format!("No saved connection is named {target:?}.");
+                return;
+            }
+        };
+        self.try_connect();
     }
     pub fn should_quit(&self) -> bool {
         self.quit
@@ -152,11 +184,16 @@ impl App {
                     self.job = None;
                     match outcome {
                         Ok(connected) => self.connected(connected, saved),
-                        Err(e) => {
-                            self.status = format!("Connection failed: {}", session::error_text(&e));
+                        Err(ConnectError::Failed(e)) => {
+                            self.status = format!("Connection failed: {e}");
+                        }
+                        Err(ConnectError::NeedsPassword(why)) => {
+                            self.form.ask_password(&self.history);
+                            self.status = why;
                         }
                     }
                 }
+                Message::Notice(notice) => self.status = notice,
                 Message::Event(event) => self.receive(event),
                 Message::Finished(report) => self.finished(report),
             }
@@ -190,7 +227,7 @@ impl App {
         let Some(job) = self.job.take() else {
             return;
         };
-        self.transaction = report.transaction;
+        self.state = report.state;
         let status = match report.outcome {
             Ok(Output::Done(summary)) => {
                 if !job.received {
@@ -217,6 +254,10 @@ impl App {
                     "Table list refreshed.".into()
                 }
             },
+            Ok(Output::AccessChanged) if self.state.read_only => "Writes are blocked.".into(),
+            Ok(Output::AccessChanged) => {
+                "Writes are allowed until you disconnect. Alt+W blocks them again.".into()
+            }
             Err(_) if report.cancelled && job.received => {
                 self.grid.result.truncated = true;
                 format!(
@@ -233,9 +274,16 @@ impl App {
             Err(e) if job.task == Task::Tables => {
                 format!("Cannot list tables: {}", session::error_text(&e))
             }
+            Err(e) if job.task == Task::Access => session::error_text(&e),
             Err(e) => {
-                self.grid.fail(session::error_text(&e));
-                "Query failed.".into()
+                let error = session::error_text(&e);
+                let words = error.to_ascii_lowercase().replace(['-', ' '], "");
+                self.grid.fail(error);
+                if self.state.read_only && words.contains("readonly") {
+                    "Blocked: this connection is read-only. Alt+W allows writes.".into()
+                } else {
+                    "Query failed.".into()
+                }
             }
         };
         self.status = match report.notice {
@@ -265,21 +313,49 @@ impl App {
         }
         self.redis = redis.then(|| RedisPanel::new(connected.snapshot));
         self.tables = TableBrowser::new(if redis { vec![] } else { connected.tables });
+        self.state = connected.session.state();
         self.session = Some(Arc::new(Mutex::new(connected.session)));
-        self.transaction = Transaction::None;
         self.grid = Grid {
             wide_last_column: redis,
             ..Default::default()
         };
         self.active_object.clear();
         self.popup = None;
-        self.label = saved.url.clone();
         self.connecting = false;
         self.form = ConnectionForm::new(true); // Discard in-memory password input.
-        self.status = match self.history.remember(saved) {
-            Ok(()) => String::new(),
-            Err(e) => format!("Could not save connection history: {e}"),
+        self.status = if self.state.exposed {
+            let fix = match saved.url.split(':').next() {
+                Some("mysql") => "add ?ssl-mode=REQUIRED to the URL",
+                Some("postgres" | "postgresql") => "add ?sslmode=require to the URL",
+                _ => "use a rediss:// URL",
+            };
+            format!("Traffic to this server is not encrypted. To require encryption, {fix}.")
+        } else {
+            String::new()
         };
+        if let Some(old) = self.history.find(&saved.url)
+            && !saved.options.save_password
+        {
+            self.forget_password(old);
+        }
+        self.connection = saved.clone();
+        if let Err(e) = self.history.remember(saved) {
+            self.status = format!("Could not save the connection: {e}");
+        }
+    }
+    /// Removes the saved connection's password from the system keyring, if it has one there.
+    fn forget_password(&self, index: usize) {
+        let saved = self.history.entries[index].clone();
+        if !saved.options.save_password {
+            return;
+        }
+        let (keyring, tx) = (self.keyring.clone(), self.tx.clone());
+        tokio::spawn(async move {
+            if let Err(e) = keyring.delete(&saved).await {
+                let notice = format!("Could not remove the saved password: {e:#}");
+                let _ = tx.send(Message::Notice(notice));
+            }
+        });
     }
     fn show_result(&mut self, mut result: QueryResult) {
         if let Some(redis) = &mut self.redis {
@@ -294,11 +370,10 @@ impl App {
         if self.busy() {
             return Ok(());
         }
-        let Some(raw) = self.form.url(&self.history)? else {
+        let Some(Request { saved, url }) = self.form.request(&self.history)? else {
             self.status = "Enter the password for the selected connection.".into();
             return Ok(());
         };
-        let saved = SavedConnection::from_url(&raw)?;
         let (cancel, mut signal) = session::cancellation();
         self.job = Some(Job {
             task: Task::Connect,
@@ -306,22 +381,25 @@ impl App {
             received: false,
         });
         self.running("Connecting… (15 second timeout)");
-        let tx = self.tx.clone();
+        let (keyring, tx) = (self.keyring.clone(), self.tx.clone());
         tokio::spawn(async move {
-            let open = async {
-                let mut session = Session::connect(&raw).await?;
-                let (tables, snapshot) = session.tables().await?;
-                Ok(Connected {
-                    session,
-                    tables,
-                    snapshot,
-                })
-            };
+            // A typed password is stored once it has proven to work.
+            let new_password = url
+                .clone()
+                .filter(|_| saved.needs_password && saved.options.save_password);
             let outcome = tokio::select! {
-                outcome = open => outcome,
-                () = signal.raised() => Err(anyhow!("Cancelled")),
+                outcome = open(&saved, url, &keyring) => outcome,
+                () = signal.raised() => Err(ConnectError::Failed("Cancelled".into())),
             };
-            let _ = tx.send(Message::Connected(outcome, saved));
+            let connected = outcome.is_ok();
+            let _ = tx.send(Message::Connected(outcome, saved.clone()));
+            if let Some(url) = new_password
+                && connected
+                && let Err(e) = keyring.store(&saved, &url).await
+            {
+                let notice = format!("Could not save the password: {e:#}");
+                let _ = tx.send(Message::Notice(notice));
+            }
         });
         Ok(())
     }
@@ -382,6 +460,19 @@ impl App {
         };
         self.start(Task::Tables, Work::Tables { filter, restart }, status);
     }
+    fn toggle_writes(&mut self) {
+        if !self.connection.options.production {
+            self.status = "Only connections marked as production block writes.".into();
+        } else if self.state.read_only {
+            let text = format!(
+                "Statements can change data on {} until you disconnect.",
+                self.connection.label()
+            );
+            self.popup = Some(Popup::AllowWrites(Confirm::new("Allow writes?", text)));
+        } else {
+            self.start(Task::Access, Work::SetReadOnly(true), "Blocking writes…");
+        }
+    }
     /// Loads the selected table or key without touching the editor.
     fn preview(&mut self) {
         if self.busy() {
@@ -433,7 +524,7 @@ impl App {
             self.status = "Select a table first.".into();
             return;
         };
-        let query = table.preview_sql(self.label.starts_with("mysql:"));
+        let query = table.preview_sql(self.connection.url.starts_with("mysql:"));
         self.editor.cancel_selection();
         self.editor.move_cursor(CursorMove::Bottom);
         self.editor.move_cursor(CursorMove::End);
@@ -452,7 +543,7 @@ impl App {
             return None;
         }
         match &mut self.popup {
-            Some(Popup::Value(_)) => None,
+            Some(Popup::Value(_) | Popup::AllowWrites(_)) => None,
             Some(Popup::Find(text)) => Some(text),
             Some(Popup::Filters(form)) => form.active_text(),
             None if self.connecting => self.form.active_text(),
@@ -522,8 +613,7 @@ impl App {
                     self.cancel();
                 }
             } else {
-                let saved = self.history.entries.len();
-                let action = self.form.key(key, saved, self.session.is_some());
+                let action = self.form.key(key, &self.history, self.session.is_some());
                 self.form_action(action);
             }
         } else if self.popup.is_some() {
@@ -576,6 +666,26 @@ impl App {
                 self.connecting = false;
                 self.status.clear();
             }
+            FormAction::Invalid(why) => self.status = why,
+            FormAction::Save(index, saved) => {
+                let old = &self.history.entries[index];
+                if !saved.options.save_password || saved.url != old.url {
+                    self.forget_password(index);
+                }
+                self.status = match self.history.replace(index, saved) {
+                    Ok(()) => "Saved. Changes apply the next time you connect.".into(),
+                    Err(e) => format!("Could not save the connection: {e}"),
+                };
+                self.form = ConnectionForm::with_saved(index);
+            }
+            FormAction::Delete(index) => {
+                self.forget_password(index);
+                self.status = match self.history.remove(index) {
+                    Ok(()) => "Connection deleted.".into(),
+                    Err(e) => format!("Could not save the connections: {e}"),
+                };
+                self.form = ConnectionForm::with_saved(index.saturating_sub(1));
+            }
         }
     }
     fn popup_key(&mut self, key: KeyEvent) {
@@ -588,6 +698,15 @@ impl App {
             Some(Popup::Filters(form)) => {
                 let action = form.key(key);
                 self.filter_action(action);
+            }
+            Some(Popup::AllowWrites(confirm)) => {
+                let answer = confirm.key(key);
+                if answer.is_some() {
+                    self.popup = None;
+                }
+                if answer == Some(Answer::Yes) {
+                    self.start(Task::Access, Work::SetReadOnly(false), "Allowing writes…");
+                }
             }
             Some(Popup::Find(text)) => match key.code {
                 KeyCode::Esc => self.popup = None,
@@ -681,6 +800,7 @@ impl App {
                 self.connecting = true;
                 self.status = "Choose another connection. Esc returns to the workspace.".into();
             }
+            KeyCode::Char('w' | 'W') if key.modifiers.contains(M::ALT) => self.toggle_writes(),
             KeyCode::F(3) => self.refresh(false),
             KeyCode::F(5) => self.run_query(),
             KeyCode::Enter if key.modifiers.contains(M::CONTROL) => self.run_query(),
@@ -762,7 +882,7 @@ impl App {
             if click && self.buttons[3].contains(point) {
                 self.help = Some(Help::default());
             } else if !self.busy() {
-                let action = self.form.mouse(mouse, self.history.entries.len());
+                let action = self.form.mouse(mouse, &self.history);
                 self.form_action(action);
             }
         } else if let Some(popup) = &mut self.popup {
@@ -776,7 +896,7 @@ impl App {
                     let action = form.click(point);
                     self.filter_action(action);
                 }
-                Popup::Filters(_) | Popup::Find(_) => {}
+                Popup::Filters(_) | Popup::Find(_) | Popup::AllowWrites(_) => {}
             }
         } else {
             self.workspace_mouse(mouse, point);
@@ -892,6 +1012,7 @@ impl App {
         match &mut self.popup {
             Some(Popup::Value(viewer)) => viewer.draw(frame, area),
             Some(Popup::Filters(form)) => form.draw(frame, area),
+            Some(Popup::AllowWrites(confirm)) => confirm.draw(frame, area),
             Some(Popup::Find(text)) => {
                 let popup = centered(area, 70, 5);
                 frame.render_widget(Clear, popup);
@@ -979,23 +1100,56 @@ impl App {
         };
         let focused = self.focus == Focus::Editor;
         field(frame, editor, &mut self.editor, title, focused);
-        self.draw_badges(frame, editor);
         self.draw_results(frame, results);
+        if self.connection.options.production {
+            for pane in self.panes {
+                ui::mark_dangerous(frame, pane);
+            }
+        }
+        self.draw_badges(frame, editor);
     }
     /// Draws connection states that must never go unnoticed on the editor's bottom border.
     fn draw_badges(&self, frame: &mut Frame, editor: Rect) {
-        let badge = match self.transaction {
-            Transaction::None => return,
-            Transaction::Open => " TRANSACTION OPEN ",
-            Transaction::Failed => " TRANSACTION FAILED · ROLLBACK ",
+        // Each has a short form for narrow terminals.
+        let mut badges = vec![];
+        match self.state.transaction {
+            Transaction::None => {}
+            Transaction::Open => badges.push((" TRANSACTION OPEN ", " TX OPEN ")),
+            Transaction::Failed => {
+                badges.push((" TRANSACTION FAILED · ROLLBACK ", " TX FAILED "));
+            }
+        }
+        if self.connection.options.production {
+            badges.push(if self.state.read_only {
+                (" PRODUCTION · READ ONLY ", " READ ONLY ")
+            } else {
+                (" PRODUCTION · WRITES ALLOWED ", " WRITES ALLOWED ")
+            });
+        }
+        if self.state.exposed {
+            badges.push((" NOT ENCRYPTED ", " NO TLS "));
+        }
+        let line = |short: bool| {
+            let mut spans = vec![];
+            for (long_form, short_form) in &badges {
+                let text = if short { *short_form } else { *long_form };
+                spans.push(Span::styled(text, ui::warning()));
+                spans.push(Span::raw(" "));
+            }
+            Line::from(spans)
         };
-        let width = (badge.chars().count() as u16).min(editor.width.saturating_sub(2));
+        let room = editor.width.saturating_sub(2);
+        let mut shown = line(false);
+        if shown.width() as u16 > room {
+            shown = line(true);
+        }
+        let width = (shown.width() as u16).min(room);
         let area = Rect::new(editor.right() - 1 - width, editor.bottom() - 1, width, 1);
-        frame.render_widget(Paragraph::new(badge).style(ui::warning()), area);
+        frame.render_widget(shown, area);
     }
     fn draw_results(&mut self, frame: &mut Frame, area: Rect) {
         let shown = if self.active_object.is_empty() {
-            &self.label
+            self.connection.label()
         } else {
             &self.active_object
         };
@@ -1021,4 +1175,43 @@ impl App {
         };
         self.grid.draw(frame, inner, hint);
     }
+}
+
+async fn open(
+    saved: &SavedConnection,
+    url: Option<String>,
+    keyring: &Keyring,
+) -> Result<Connected, ConnectError> {
+    let stored = url.is_none();
+    let url = match url {
+        Some(url) => url,
+        None => match keyring.load(saved).await {
+            Ok(Some(url)) => url,
+            Ok(None) => {
+                let why = "No password is saved yet. Enter it once to save it.";
+                return Err(ConnectError::NeedsPassword(why.into()));
+            }
+            Err(e) => {
+                let why = format!("Cannot read the saved password: {e:#}");
+                return Err(ConnectError::NeedsPassword(why));
+            }
+        },
+    };
+    let connect = async {
+        let mut session = Session::connect(&url, saved.options.production).await?;
+        let (tables, snapshot) = session.tables().await?;
+        Ok(Connected {
+            session,
+            tables,
+            snapshot,
+        })
+    };
+    connect.await.map_err(|e: anyhow::Error| {
+        let text = session::error_text(&e);
+        if stored && session::wrong_password(&e) {
+            ConnectError::NeedsPassword(format!("The saved password was not accepted: {text}"))
+        } else {
+            ConnectError::Failed(text)
+        }
+    })
 }

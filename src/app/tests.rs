@@ -215,7 +215,7 @@ async fn startup_query_preview_and_history_reconnect() {
     std::fs::remove_file(path).unwrap();
 }
 async fn memory() -> Session {
-    Session::connect("sqlite::memory:").await.unwrap()
+    Session::connect("sqlite::memory:", false).await.unwrap()
 }
 async fn sqlite_app(setup: &str) -> App {
     let mut session = memory().await;
@@ -302,7 +302,7 @@ fn every_help_line_can_be_reached() {
         assert!(first.contains("Everywhere"));
         a.key(KeyEvent::new(KeyCode::End, M::NONE));
         let last = screen(&mut a, width, height);
-        assert!(last.contains("Never saved; asked for again"));
+        assert!(last.contains("Only saved in the system keyring"));
     }
 }
 async fn wait_for_work(a: &mut App) {
@@ -693,4 +693,192 @@ async fn an_open_transaction_is_always_visible() {
             assert_eq!(shown, visible, "{sql} at {w}x{h}");
         }
     }
+}
+/// An app whose saved connections live in a new temporary folder.
+fn app_with_history(name: &str) -> (App, std::path::PathBuf) {
+    let dir = std::env::temp_dir().join(format!("dbrust-{name}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let history = History::load_from(dir.join("connections.json")).unwrap();
+    (App::new(history), dir)
+}
+fn alt(c: char) -> KeyEvent {
+    KeyEvent::new(KeyCode::Char(c), M::ALT)
+}
+async fn run_sql(a: &mut App, sql: &str) {
+    a.editor = input(sql, false);
+    press(a, KeyCode::F(5));
+    wait_for_work(a).await;
+}
+#[test]
+fn every_connection_screen_fits_the_smallest_terminal() {
+    let mut a = app();
+    let saved = SavedConnection {
+        name: "live".into(),
+        ..SavedConnection::from_url("postgres://u:p@db.example.com/app").unwrap()
+    };
+    a.history.entries.push(saved);
+    for mode in [Mode::Url, Mode::Manual] {
+        a.form.set_mode(mode);
+        let shown = screen(&mut a, 55, 26);
+        for text in [
+            "Name (optional)",
+            "[ ] Production",
+            "[ ] Save password",
+            "Connect  ↵",
+        ] {
+            assert!(shown.contains(text), "{mode:?} is missing {text}:\n{shown}");
+        }
+    }
+    a.form.set_mode(Mode::History);
+    press(&mut a, KeyCode::Char('e'));
+    let shown = screen(&mut a, 55, 26);
+    for text in ["db.example.com/app", "live", "[ ] Production", "Save  ↵"] {
+        assert!(shown.contains(text), "edit is missing {text}:\n{shown}");
+    }
+}
+#[tokio::test]
+async fn production_connections_stay_read_only_until_writes_are_allowed() {
+    let (mut a, dir) = app_with_history("production");
+    let url = format!("sqlite://{}?mode=rwc", dir.join("live.db").display());
+    let mut setup = Session::connect(&url, false).await.unwrap();
+    setup.execute("CREATE TABLE t(a)").await.unwrap();
+
+    a.paste(&url);
+    press(&mut a, KeyCode::Tab);
+    a.paste("live");
+    press(&mut a, KeyCode::Tab);
+    press(&mut a, KeyCode::Char(' ')); // Production
+    press(&mut a, KeyCode::Enter);
+    wait_for_work(&mut a).await;
+    assert!(!a.connecting, "{}", a.status);
+    assert!(screen(&mut a, 120, 40).contains("PRODUCTION · READ ONLY"));
+    assert!(screen(&mut a, 55, 26).contains("READ ONLY"));
+
+    run_sql(&mut a, "INSERT INTO t VALUES (1)").await;
+    assert!(a.status.contains("Alt+W allows writes"), "{}", a.status);
+    a.key(alt('w'));
+    assert!(screen(&mut a, 55, 26).contains("change data on live"));
+    press(&mut a, KeyCode::Esc);
+    run_sql(&mut a, "INSERT INTO t VALUES (1)").await;
+    assert!(a.grid.error.is_some());
+
+    a.key(alt('w'));
+    press(&mut a, KeyCode::Enter);
+    wait_for_work(&mut a).await;
+    assert!(screen(&mut a, 120, 40).contains("WRITES ALLOWED"));
+    run_sql(&mut a, "INSERT INTO t VALUES (1)").await;
+    assert_eq!(a.grid.error, None);
+    a.key(alt('w'));
+    wait_for_work(&mut a).await;
+    run_sql(&mut a, "INSERT INTO t VALUES (1)").await;
+    assert!(a.grid.error.is_some());
+
+    // Opening the same server by its plain URL or by its name keeps the protection.
+    for target in [url.as_str(), "live"] {
+        let history = History::load_from(dir.join("connections.json")).unwrap();
+        let mut b = App::new(history);
+        b.open(target);
+        wait_for_work(&mut b).await;
+        assert!(b.state.read_only, "{target}: {}", b.status);
+        assert_eq!(b.connection.label(), "live");
+    }
+    let mut b = app();
+    b.open("unknown");
+    assert!(b.connecting && b.status.contains("No saved connection"));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+#[tokio::test]
+async fn saved_connections_can_be_edited_and_deleted() {
+    let (mut a, dir) = app_with_history("edit");
+    let mut old = SavedConnection::from_url("postgres://u:p@old.example.com/app").unwrap();
+    old.options.save_password = true;
+    a.keyring.store(&old, "secret").await.unwrap();
+    let Keyring::Memory(passwords) = a.keyring.clone() else {
+        unreachable!()
+    };
+    a.history.remember(old).unwrap();
+    a.form = ConnectionForm::new(true);
+
+    press(&mut a, KeyCode::Char('e'));
+    a.paste("renamed");
+    press(&mut a, KeyCode::BackTab);
+    a.key(KeyEvent::new(KeyCode::Char('a'), M::CONTROL));
+    a.paste("postgres://u:typed@new.example.com/app");
+    press(&mut a, KeyCode::Enter);
+    let saved = &a.history.entries[0];
+    assert_eq!(saved.label(), "renamed");
+    assert_eq!(saved.url, "postgres://u@new.example.com/app");
+    assert!(saved.needs_password && saved.options.save_password);
+    // The password belonged to the old address.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(passwords.lock().unwrap().is_empty());
+
+    press(&mut a, KeyCode::Delete);
+    assert!(screen(&mut a, 55, 26).contains("Delete this connection?"));
+    press(&mut a, KeyCode::Esc);
+    assert_eq!(a.history.entries.len(), 1);
+    press(&mut a, KeyCode::Delete);
+    press(&mut a, KeyCode::Enter);
+    assert!(a.history.entries.is_empty());
+    let file = std::fs::read_to_string(dir.join("connections.json")).unwrap();
+    assert_eq!(file, "[]");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+#[tokio::test]
+#[ignore = "requires a running PostgreSQL server that checks passwords"]
+async fn postgres_password_is_saved_only_when_asked_and_after_it_works() {
+    let url = std::env::var("DBRUST_TEST_POSTGRES_URL").expect("Set DBRUST_TEST_POSTGRES_URL");
+    let password = url::Url::parse(&url)
+        .unwrap()
+        .password()
+        .unwrap()
+        .to_owned();
+    let (mut a, dir) = app_with_history("password");
+    let Keyring::Memory(passwords) = a.keyring.clone() else {
+        unreachable!()
+    };
+    let saved = SavedConnection::from_url(&url).unwrap();
+    a.history.remember(saved.clone()).unwrap();
+    a.form = ConnectionForm::new(true);
+
+    // Without opting in, the password is asked for and not kept.
+    press(&mut a, KeyCode::Enter);
+    assert_eq!(a.form.mode, Mode::Password);
+    a.paste(&password);
+    press(&mut a, KeyCode::Enter);
+    wait_for_work(&mut a).await;
+    assert!(!a.connecting, "{}", a.status);
+    assert!(passwords.lock().unwrap().is_empty());
+
+    // A wrong password is never saved.
+    for (typed, works) in [("wrong", false), (password.as_str(), true)] {
+        a.connecting = true;
+        a.form.ask_password(&a.history);
+        a.paste(typed);
+        press(&mut a, KeyCode::Tab);
+        press(&mut a, KeyCode::Char(' ')); // Save password
+        press(&mut a, KeyCode::Enter);
+        wait_for_work(&mut a).await;
+        assert_eq!(a.connecting, !works, "{}", a.status);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(passwords.lock().unwrap().is_empty(), !works);
+    }
+    let file = std::fs::read_to_string(dir.join("connections.json")).unwrap();
+    assert!(!file.contains(&password));
+
+    // Now it connects without asking, until the saved password stops working.
+    a.form = ConnectionForm::new(true);
+    a.connecting = true;
+    press(&mut a, KeyCode::Enter);
+    wait_for_work(&mut a).await;
+    assert!(!a.connecting, "{}", a.status);
+    let outdated = saved.with_password("outdated").unwrap();
+    a.keyring.store(&saved, &outdated).await.unwrap();
+    a.form = ConnectionForm::new(true);
+    a.connecting = true;
+    press(&mut a, KeyCode::Enter);
+    wait_for_work(&mut a).await;
+    assert_eq!(a.form.mode, Mode::Password);
+    assert!(a.status.contains("not accepted"), "{}", a.status);
+    std::fs::remove_dir_all(dir).unwrap();
 }

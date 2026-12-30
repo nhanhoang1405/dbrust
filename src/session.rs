@@ -2,12 +2,13 @@
 //! transaction, and reconnect after the server goes away.
 
 use crate::{
+    connection,
     db::{Database, QueryResult, Sink, Summary, TableName},
     redis_browser::{BrowserSnapshot, KeyFilter},
     schema::{self, TableView},
     sql,
 };
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use std::{
     sync::{
         Arc,
@@ -52,11 +53,25 @@ pub enum Transaction {
     Failed,
 }
 
+/// What the user must be able to see about the connection at all times.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct State {
+    pub transaction: Transaction,
+    pub read_only: bool,
+    /// Data travels to another machine without encryption.
+    pub exposed: bool,
+}
+
 /// A unit of database work requested by the interface.
 pub enum Work {
     Script(String),
     Inspect(TableName, TableView),
-    Tables { filter: KeyFilter, restart: bool },
+    Tables {
+        filter: KeyFilter,
+        restart: bool,
+    },
+    /// Allows or forbids writes until the connection ends.
+    SetReadOnly(bool),
 }
 pub enum Output {
     /// Rows were already sent as events.
@@ -68,13 +83,14 @@ pub enum Output {
         summary: String,
         snapshot: BrowserSnapshot,
     },
+    AccessChanged,
 }
 pub struct Report {
     pub outcome: Result<Output>,
     pub cancelled: bool,
     /// Something the user must know about the connection, such as lost session state.
     pub notice: Option<String>,
-    pub transaction: Transaction,
+    pub state: State,
 }
 
 /// Stops the statement running on a connection from outside that connection.
@@ -145,29 +161,45 @@ pub struct Session {
     /// Includes the password, which stays in memory only while connected.
     url: String,
     canceller: Canceller,
-    transaction: Transaction,
+    /// Every new connection starts read-only.
+    production: bool,
+    state: State,
     /// The connection is known to be dead and is reopened before the next use.
     lost: bool,
 }
 impl Session {
-    pub async fn connect(url: &str) -> Result<Self> {
-        tokio::time::timeout(CONNECT_TIMEOUT, Self::open(url))
+    pub async fn connect(url: &str, production: bool) -> Result<Self> {
+        tokio::time::timeout(CONNECT_TIMEOUT, Self::open(url, production))
             .await
             .unwrap_or_else(|_| Err(anyhow!("Connection timed out")))
     }
-    async fn open(url: &str) -> Result<Self> {
+    async fn open(url: &str, production: bool) -> Result<Self> {
         let mut db = Database::connect(url).await?;
         let canceller = Canceller::new(&mut db, url).await?;
+        if production {
+            set_read_only(&mut db, true)
+                .await
+                .context("Cannot make the connection read-only")?;
+        }
+        let exposed = !connection::is_local(url) && !encrypted(&mut db, url).await;
         Ok(Self {
             db,
             url: url.into(),
             canceller,
-            transaction: Transaction::None,
+            production,
+            state: State {
+                transaction: Transaction::None,
+                read_only: production,
+                exposed,
+            },
             lost: false,
         })
     }
     pub fn is_redis(&self) -> bool {
         self.db.is_redis()
+    }
+    pub fn state(&self) -> State {
+        self.state
     }
     #[cfg(test)]
     pub async fn execute(&mut self, script: &str) -> Result<QueryResult> {
@@ -236,7 +268,7 @@ impl Session {
             outcome,
             cancelled,
             notice,
-            transaction: self.transaction,
+            state: self.state,
         }
     }
     async fn work(&mut self, work: Work, sink: Sink<'_>) -> Result<Output> {
@@ -264,7 +296,16 @@ impl Session {
                     snapshot: self.db.redis_snapshot(),
                 })
             }
+            Work::SetReadOnly(read_only) => self.change_access(read_only).await,
         }
+    }
+    async fn change_access(&mut self, read_only: bool) -> Result<Output> {
+        if self.state.transaction != Transaction::None {
+            bail!("Finish the open transaction first; it keeps the access it started with");
+        }
+        set_read_only(&mut self.db, read_only).await?;
+        self.state.read_only = read_only;
+        Ok(Output::AccessChanged)
     }
     /// Runs statements one at a time and stops at the first error.
     async fn script(&mut self, script: &str, sink: Sink<'_>) -> Result<Summary> {
@@ -302,13 +343,13 @@ impl Session {
     async fn track_transaction(&mut self, statement: &str, succeeded: bool) {
         let words = sql::words(statement, self.db.dialect(), 5);
         let words: Vec<&str> = words.iter().map(String::as_str).collect();
-        self.transaction = match &self.db {
-            Database::Postgres(_) => after_postgres(self.transaction, &words, succeeded),
-            Database::Mysql(_) => after_mysql(self.transaction, &words, succeeded),
+        self.state.transaction = match &self.db {
+            Database::Postgres(_) => after_postgres(self.state.transaction, &words, succeeded),
+            Database::Mysql(_) => after_mysql(self.state.transaction, &words, succeeded),
             // SQLite ends transactions by itself after some errors, so ask it. It refuses to
             // nest transactions, and a new one takes no lock.
             Database::Sqlite(_)
-                if self.transaction != Transaction::None
+                if self.state.transaction != Transaction::None
                     || matches!(words.first(), Some(&("BEGIN" | "SAVEPOINT"))) =>
             {
                 if self.db.execute("BEGIN").await.is_ok()
@@ -326,16 +367,19 @@ impl Session {
     async fn reconnect(&mut self) -> Result<()> {
         if let Database::Redis(store) = &mut self.db {
             store.reconnect(&self.url).await?;
+            store.read_only = self.production;
+            self.state.read_only = self.production;
             self.lost = false;
         } else {
-            *self = Self::connect(&self.url).await?;
+            *self = Self::connect(&self.url, self.production).await?;
         }
         Ok(())
     }
     /// Reopens a dead connection and explains what was lost. Never repeats a statement.
     async fn recover(&mut self, reason: &str) -> String {
-        let had_transaction = self.transaction != Transaction::None;
-        self.transaction = Transaction::None;
+        let had_transaction = self.state.transaction != Transaction::None;
+        let could_write = self.production && !self.state.read_only;
+        self.state.transaction = Transaction::None;
         self.lost = true;
         let lost = match (self.db.is_redis(), had_transaction) {
             (true, _) => "",
@@ -345,7 +389,14 @@ impl Session {
             (false, false) => " Temporary tables and session settings are gone.",
         };
         match self.reconnect().await {
-            Ok(()) => format!("{reason}. Reconnected.{lost} The query was not run again."),
+            Ok(()) => {
+                let access = if could_write {
+                    " Writes are blocked again."
+                } else {
+                    ""
+                };
+                format!("{reason}. Reconnected.{lost}{access} The query was not run again.")
+            }
             Err(e) => format!(
                 "{reason}.{lost} Could not reconnect: {}. The next query tries again.",
                 error_text(&e)
@@ -354,6 +405,44 @@ impl Session {
     }
 }
 
+/// Guards against accidental writes. SQL and scripts can still lift it on purpose.
+async fn set_read_only(db: &mut Database, read_only: bool) -> Result<()> {
+    let mode = if read_only { "ONLY" } else { "WRITE" };
+    let statement = match db {
+        Database::Postgres(_) => {
+            format!("SET SESSION CHARACTERISTICS AS TRANSACTION READ {mode}")
+        }
+        Database::Mysql(_) => format!("SET SESSION TRANSACTION READ {mode}"),
+        Database::Sqlite(_) => format!("PRAGMA query_only = {}", u8::from(read_only)),
+        Database::Redis(store) => {
+            store.read_only = read_only;
+            return Ok(());
+        }
+    };
+    db.execute(&statement).await?;
+    Ok(())
+}
+/// Unknown counts as encrypted, so that a warning is always justified.
+async fn encrypted(db: &mut Database, url: &str) -> bool {
+    match db {
+        Database::Postgres(_) => {
+            let query = "SELECT ssl FROM pg_stat_ssl WHERE pid = pg_backend_pid()";
+            scalar(db, query)
+                .await
+                .map_or(true, |ssl| ssl.starts_with('t'))
+        }
+        Database::Mysql(_) => match db.execute("SHOW SESSION STATUS LIKE 'Ssl_cipher'").await {
+            Ok(status) => status
+                .rows
+                .first()
+                .and_then(|row| row.get(1))
+                .is_none_or(|cipher| !cipher.as_str().is_empty()),
+            Err(_) => true,
+        },
+        Database::Sqlite(_) => true,
+        Database::Redis(_) => url.starts_with("rediss:"),
+    }
+}
 async fn scalar(db: &mut Database, query: &str) -> Result<String> {
     let result = db.execute(query).await?;
     let cell = result.rows.first().and_then(|row| row.first());
@@ -413,24 +502,37 @@ pub fn error_text(error: &anyhow::Error) -> String {
     parts.join(": ")
 }
 
+pub fn wrong_password(error: &anyhow::Error) -> bool {
+    if let Some(error) = error.downcast_ref::<redis::RedisError>() {
+        return error.kind() == redis::ErrorKind::AuthenticationFailed
+            || matches!(error.code(), Some("WRONGPASS" | "NOAUTH"));
+    }
+    error_code(error).is_some_and(|code| matches!(code.as_str(), "28P01" | "28000" | "1045"))
+}
+/// The PostgreSQL SQLSTATE or MySQL error number.
+fn error_code(error: &anyhow::Error) -> Option<String> {
+    let Some(sqlx::Error::Database(error)) = error.downcast_ref::<sqlx::Error>() else {
+        return None;
+    };
+    error
+        .try_downcast_ref::<sqlx::mysql::MySqlDatabaseError>()
+        .map(|e| e.number().to_string())
+        .or_else(|| error.code().map(Into::into))
+}
+
 fn connection_lost(error: &anyhow::Error) -> bool {
     if let Some(error) = error.downcast_ref::<redis::RedisError>() {
         return !error.is_timeout() && (error.is_connection_dropped() || error.is_io_error());
     }
     match error.downcast_ref::<sqlx::Error>() {
         Some(sqlx::Error::Io(_) | sqlx::Error::Protocol(_) | sqlx::Error::Tls(_)) => true,
-        Some(sqlx::Error::Database(error)) => {
-            // PostgreSQL shutdowns and MySQL idle timeouts arrive as ordinary errors.
-            let code = error
-                .try_downcast_ref::<sqlx::mysql::MySqlDatabaseError>()
-                .map(|e| e.number().to_string())
-                .or_else(|| error.code().map(Into::into))
-                .unwrap_or_default();
+        // PostgreSQL shutdowns and MySQL idle timeouts arrive as ordinary errors.
+        Some(sqlx::Error::Database(_)) => error_code(error).is_some_and(|code| {
             matches!(
                 code.as_str(),
                 "57P01" | "57P02" | "57P03" | "57P05" | "25P03" | "1927" | "4031"
             )
-        }
+        }),
         _ => false,
     }
 }
@@ -529,7 +631,7 @@ mod tests {
 
     #[tokio::test]
     async fn sqlite_rows_arrive_before_the_query_ends() {
-        let mut session = Session::connect("sqlite::memory:").await.unwrap();
+        let mut session = Session::connect("sqlite::memory:", false).await.unwrap();
         let (_cancel, signal) = cancellation();
         let mut events = vec![];
         let sql = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 30000)
@@ -550,7 +652,7 @@ mod tests {
 
     #[tokio::test]
     async fn sqlite_cancel_keeps_the_database_and_later_queries_work() {
-        let mut session = Session::connect("sqlite::memory:").await.unwrap();
+        let mut session = Session::connect("sqlite::memory:", false).await.unwrap();
         run(
             &mut session,
             "CREATE TABLE kept(a); INSERT INTO kept VALUES (7)",
@@ -569,15 +671,15 @@ mod tests {
 
     #[tokio::test]
     async fn sqlite_transactions_and_partial_scripts_are_reported() {
-        let mut session = Session::connect("sqlite::memory:").await.unwrap();
+        let mut session = Session::connect("sqlite::memory:", false).await.unwrap();
         let (report, _) = run(&mut session, "BEGIN; CREATE TABLE t(a)").await;
-        assert_eq!(report.transaction, Transaction::Open);
+        assert_eq!(report.state.transaction, Transaction::Open);
         let (report, _) = run(
             &mut session,
             "INSERT INTO t VALUES (1); SELECT nope; SELECT 1",
         )
         .await;
-        assert_eq!(report.transaction, Transaction::Open);
+        assert_eq!(report.state.transaction, Transaction::Open);
         let message = failure(&report);
         assert!(
             message.starts_with(
@@ -587,7 +689,7 @@ mod tests {
         );
         assert_eq!(message.matches("nope").count(), 1, "{message}");
         let (report, _) = run(&mut session, "COMMIT").await;
-        assert_eq!(report.transaction, Transaction::None);
+        assert_eq!(report.state.transaction, Transaction::None);
         let (_, result) = run(&mut session, "SELECT count(*) FROM t").await;
         assert_eq!(result.rows[0][0], "1");
     }
@@ -621,7 +723,7 @@ mod tests {
     }
     /// Checks cancelling, dropping, and reconnecting on a real server.
     async fn cancel_and_reconnect(url: &str, sleep: &str, id: &str, kill: &str) {
-        let mut session = Session::connect(url).await.unwrap();
+        let mut session = Session::connect(url, false).await.unwrap();
         let start = Instant::now();
         let report = run_cancelled(&mut session, sleep, &[200]).await;
         assert!(report.cancelled, "{:?}", report.notice);
@@ -642,7 +744,7 @@ mod tests {
         let (report, _) = run(&mut session, id).await;
         assert!(report.outcome.is_err());
         assert!(!report.cancelled);
-        assert_eq!(report.transaction, Transaction::None);
+        assert_eq!(report.state.transaction, Transaction::None);
         let notice = report.notice.unwrap();
         assert!(notice.contains("Connection lost. Reconnected."), "{notice}");
         assert!(notice.contains("transaction was rolled back"), "{notice}");
@@ -659,7 +761,7 @@ mod tests {
         );
         let (port, stall) = proxy(target).await;
         proxied.set_port(Some(port)).unwrap();
-        let mut session = Session::connect(proxied.as_str()).await.unwrap();
+        let mut session = Session::connect(proxied.as_str(), false).await.unwrap();
         stall.send(true).unwrap();
         let start = Instant::now();
         let report = run_cancelled(&mut session, sleep, &[200, 300]).await;
@@ -680,18 +782,18 @@ mod tests {
             "SELECT pg_terminate_backend({})",
         )
         .await;
-        let mut session = Session::connect(&url).await.unwrap();
+        let mut session = Session::connect(&url, false).await.unwrap();
         let (report, _) = run(
             &mut session,
             "BEGIN; SET TRANSACTION ISOLATION LEVEL SERIALIZABLE; SELECT 1",
         )
         .await;
         assert!(report.outcome.is_ok(), "{}", failure(&report));
-        assert_eq!(report.transaction, Transaction::Open);
+        assert_eq!(report.state.transaction, Transaction::Open);
         let report = run_cancelled(&mut session, "SELECT pg_sleep(30)", &[100]).await;
-        assert_eq!(report.transaction, Transaction::Failed);
+        assert_eq!(report.state.transaction, Transaction::Failed);
         let (report, _) = run(&mut session, "ROLLBACK").await;
-        assert_eq!(report.transaction, Transaction::None);
+        assert_eq!(report.state.transaction, Transaction::None);
     }
     #[tokio::test]
     #[ignore = "requires a running MySQL server"]
@@ -711,7 +813,7 @@ mod tests {
     #[ignore = "requires a running Redis server"]
     async fn redis_abandons_slow_commands_and_reconnects() {
         let url = std::env::var("DBRUST_TEST_REDIS_URL").expect("Set DBRUST_TEST_REDIS_URL");
-        let mut session = Session::connect(&url).await.unwrap();
+        let mut session = Session::connect(&url, false).await.unwrap();
         let start = Instant::now();
         let report = run_cancelled(&mut session, "BLPOP dbrust:never 10", &[100]).await;
         assert!(report.cancelled);
@@ -737,5 +839,94 @@ mod tests {
                 .contains("Connection lost. Reconnected.")
         );
         assert!(run(&mut session, "PING").await.0.outcome.is_ok());
+    }
+
+    /// Checks that a production connection only writes after it is allowed to.
+    async fn guards_writes(url: &str, setup: &str, write: &str) {
+        let mut other = Database::connect(url).await.unwrap();
+        other.execute(setup).await.unwrap();
+        let mut session = Session::connect(url, true).await.unwrap();
+        assert!(session.state().read_only);
+        let (report, _) = run(&mut session, write).await;
+        assert!(report.outcome.is_err(), "{write} was not blocked");
+        let (_cancel, signal) = cancellation();
+        let work = Work::SetReadOnly(false);
+        let report = session.perform(work, signal, &mut |_| {}).await;
+        assert!(report.outcome.is_ok(), "{}", failure(&report));
+        assert!(!report.state.read_only);
+        let (report, _) = run(&mut session, write).await;
+        assert!(report.outcome.is_ok(), "{}", failure(&report));
+
+        let notice = session.recover("Connection lost").await;
+        assert!(notice.contains("Writes are blocked again."), "{notice}");
+        assert!(session.state().read_only);
+        let (report, _) = run(&mut session, write).await;
+        assert!(report.outcome.is_err());
+    }
+    #[tokio::test]
+    async fn sqlite_production_connections_guard_writes() {
+        let path = std::env::temp_dir().join(format!("dbrust-guard-{}.db", std::process::id()));
+        let url = format!("sqlite://{}?mode=rwc", path.display());
+        guards_writes(&url, "CREATE TABLE t(a)", "INSERT INTO t VALUES (1)").await;
+        std::fs::remove_file(path).unwrap();
+    }
+    #[tokio::test]
+    #[ignore = "requires a running PostgreSQL server"]
+    async fn postgres_production_connections_guard_writes() {
+        let url = std::env::var("DBRUST_TEST_POSTGRES_URL").expect("Set DBRUST_TEST_POSTGRES_URL");
+        let setup = "DROP TABLE IF EXISTS dbrust_guard; CREATE TABLE dbrust_guard(a int)";
+        guards_writes(&url, setup, "INSERT INTO dbrust_guard VALUES (1)").await;
+        let ddl = "ALTER TABLE dbrust_guard ADD COLUMN IF NOT EXISTS b int";
+        guards_writes(&url, setup, ddl).await;
+        let mut db = Database::connect(&url).await.unwrap();
+        db.execute("DROP TABLE dbrust_guard").await.unwrap();
+        let encrypted = encrypted(&mut db, &url).await;
+        assert!(!encrypted, "the test server is expected to run without TLS");
+    }
+    #[tokio::test]
+    #[ignore = "requires a running MySQL server"]
+    async fn mysql_production_connections_guard_writes() {
+        let url = std::env::var("DBRUST_TEST_MYSQL_URL").expect("Set DBRUST_TEST_MYSQL_URL");
+        let setup = "DROP TABLE IF EXISTS dbrust_guard; CREATE TABLE dbrust_guard(a int)";
+        guards_writes(&url, setup, "INSERT INTO dbrust_guard VALUES (1)").await;
+        let mut plain = url::Url::parse(&url).unwrap();
+        plain.query_pairs_mut().append_pair("ssl-mode", "DISABLED");
+        let mut db = Database::connect(plain.as_str()).await.unwrap();
+        db.execute("DROP TABLE dbrust_guard").await.unwrap();
+        assert!(!encrypted(&mut db, &url).await);
+    }
+    #[tokio::test]
+    #[ignore = "requires a running Redis server"]
+    async fn redis_production_connections_guard_writes() {
+        let url = std::env::var("DBRUST_TEST_REDIS_URL").expect("Set DBRUST_TEST_REDIS_URL");
+        guards_writes(&url, "DEL dbrust:guard", "SET dbrust:guard 1").await;
+        let mut session = Session::connect(&url, true).await.unwrap();
+        for allowed in [
+            "GET dbrust:guard",
+            "OBJECT ENCODING dbrust:guard",
+            "PING",
+            "CONFIG GET maxmemory",
+            "EVAL_RO 'return 1' 0",
+        ] {
+            let (report, _) = run(&mut session, allowed).await;
+            assert!(report.outcome.is_ok(), "{allowed}: {}", failure(&report));
+        }
+        for blocked in [
+            "GET dbrust:guard\nDEL dbrust:guard",
+            "del dbrust:guard",
+            "EVAL 'return 1' 0",
+            "CONFIG SET maxmemory 0",
+            "FLUSHALL",
+            "CLIENT KILL ID 1",
+            "PUBLISH a b",
+            "SORT dbrust:guard STORE x",
+        ] {
+            let (report, _) = run(&mut session, blocked).await;
+            assert!(failure(&report).contains("read-only"), "{blocked}");
+        }
+        let mut db = Database::connect(&url).await.unwrap();
+        let value = db.execute("GET dbrust:guard").await.unwrap();
+        assert_eq!(value.rows[0][1], "1");
+        db.execute("DEL dbrust:guard").await.unwrap();
     }
 }

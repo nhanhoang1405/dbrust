@@ -8,6 +8,8 @@ pub const ACCENT: Color = Color::Rgb(96, 215, 174);
 pub const MUTED: Color = Color::Rgb(140, 155, 175);
 pub const BORDER: Color = Color::Rgb(55, 69, 85);
 pub const ERROR: Color = Color::LightRed;
+/// Borders of a production connection, without and with focus.
+const DANGER: [Color; 2] = [Color::Rgb(150, 55, 60), Color::Rgb(255, 110, 110)];
 
 pub fn input(value: &str, secret: bool) -> TextArea<'static> {
     let mut area = TextArea::from([value.to_string()]);
@@ -36,11 +38,11 @@ pub fn button(frame: &mut Frame, area: Rect, label: &str, active: bool) {
         area,
     );
 }
-/// Draws a text field, showing its cursor only while it has focus.
 /// Marks a connection state that can cause harm when overlooked.
 pub fn warning() -> Style {
     Style::default().fg(Color::Black).bg(Color::Yellow).bold()
 }
+/// Draws a text field, showing its cursor only while it has focus.
 pub fn field(
     frame: &mut Frame,
     area: Rect,
@@ -55,6 +57,23 @@ pub fn field(
         Style::default()
     });
     frame.render_widget(&*text, area);
+}
+/// Turns a panel's border red without hiding whether it has focus.
+pub fn mark_dangerous(frame: &mut Frame, area: Rect) {
+    let buffer = frame.buffer_mut();
+    for position in area.positions() {
+        let edge = position.x == area.x
+            || position.x + 1 == area.right()
+            || position.y == area.y
+            || position.y + 1 == area.bottom();
+        if edge && let Some(cell) = buffer.cell_mut(position) {
+            match cell.fg {
+                BORDER => cell.fg = DANGER[0],
+                ACCENT => cell.fg = DANGER[1],
+                _ => {}
+            }
+        }
+    }
 }
 pub fn centered(area: Rect, width: u16, height: u16) -> Rect {
     let w = area.width.min(width);

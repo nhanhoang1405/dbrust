@@ -32,7 +32,16 @@ The startup screen always offers three methods. Use **F2**, click a method tab, 
 
 - **Connection URL:** enter a PostgreSQL, MySQL, SQLite, Redis, Valkey, or KeyDB URL. The input is masked because URLs may contain passwords.
 - **Manual fields:** driver, host, port, database, username, and password. Left/Right on the driver field cycles `postgres`, `mysql`, `sqlite`, `redis`, `rediss`, `valkey`, and `keydb`. Blank ports use 5432 for PostgreSQL or 3306 for MySQL, or 6379 for Redis-compatible servers. Redis Database is a nonnegative logical database number (default 0); username and password are optional. For SQLite, enter a file path or `:memory:` in Database; the other fields are ignored. Manual SQLite connections create the file if needed.
-- **Recent connections:** choose a successful connection with Up/Down, then Enter or click Connect. Passwords are requested again when needed.
+- **Recent connections:** choose a saved connection with Up/Down, then Enter or click Connect. E edits it and Delete removes it. The password is requested again unless it is in the system keyring.
+
+`dbrust <url>` connects directly, and `dbrust <name>` opens a saved connection by its name. Leave the password out of the URL to keep it out of your shell history; dbrust asks for it when the connection is known to need one.
+
+Each connection can have a name and two options. Tab to an option and press Space to change it:
+
+- **Production:** the connection is read-only until you allow writes with Alt+W, which lasts until the connection ends. Its panels have a red border. PostgreSQL, MySQL, and SQLite enforce this in the session. For Redis, dbrust blocks every command that the server does not mark as reading data. This guards against accidents; SQL such as `SET TRANSACTION READ WRITE` can still lift it on purpose. Connecting again by URL keeps the option on, so turn it off with E.
+- **Save password:** keep the password in the system keyring (Secret Service on Linux, Keychain on macOS, Credential Manager on Windows). It is stored after it has worked once.
+
+When a server on another machine is reached without encryption, the editor shows `NOT ENCRYPTED`.
 
 Tab and Shift+Tab move focus. Enter advances manual fields and connects from the last field or the Connect button. Click any field to place its cursor. Connections have a 15-second timeout.
 
@@ -52,7 +61,7 @@ keydb://localhost:6379/0
 
 URL credentials must be percent-encoded. Manual fields accept literal credentials, including punctuation, spaces, and percent signs.
 
-Successful connections are stored in the platform config directory, normally `~/.config/dbrust/connections.json` on Linux (respects `XDG_CONFIG_HOME`). The most recent 20 distinct connections are retained. Password components and password query parameters are removed before saving; Unix history files use mode `0600`. Usernames, database names, hosts, and other connection options are retained. Entries that dbrust cannot read are skipped and kept in the file; a file that is not valid JSON is renamed to `connections.json.invalid` at the next successful connection. Passwords stay in memory only for connection entry and execution; there is no credential vault integration.
+Successful connections are stored in the platform config directory, normally `~/.config/dbrust/connections.json` on Linux (respects `XDG_CONFIG_HOME`). All named connections and the 20 most recent unnamed ones are retained. Password components and password query parameters are removed before saving; Unix history files use mode `0600`. Usernames, database names, hosts, and other connection options are retained. Entries that dbrust cannot read are skipped and kept in the file; a file that is not valid JSON is renamed to `connections.json.invalid` at the next successful connection. Passwords stay in memory while you are connected, and in the system keyring only for connections with **Save password** on.
 
 ## Work with SQL
 
@@ -73,6 +82,7 @@ The workspace has a table browser, multiline SQL editor, results grid with schem
 | Home / End in results | First cell / last row |
 | Esc | Cancel running work (again drops the connection); otherwise focus Browser, close a popup, or return from connection switching |
 | F2 | Open connection selection |
+| Alt+W | Allow or block writes on a production connection |
 | F3 | Refresh tables, or continue/rescan Redis keys |
 | F4 in Redis | Name/type/expiry filters and TTL bounds |
 | Ctrl+C / Ctrl+V | Copy current text/key/cell; paste into the active text field |
@@ -167,7 +177,7 @@ python3 scripts/smoke_tui.py
 
 The Python smoke test uses a real Unix pseudo-terminal, an isolated config directory, and SQLite in memory. It exercises connection entry, bracketed paste, multiline SQL execution, function keys, history creation, and clean exit.
 
-Eleven server integration tests are explicitly ignored in the default run. Run them against dedicated test databases:
+Fifteen server integration tests are explicitly ignored in the default run. Run them against dedicated test databases:
 
 ```sh
 DBRUST_TEST_POSTGRES_URL='postgres://user:password@localhost/testdb' \
@@ -195,11 +205,12 @@ Planned work is listed in [docs/roadmap.md](docs/roadmap.md).
 - `src/connection.rs`: URL construction, credential removal, and history persistence.
 - `src/db.rs`: native database connections, schema listing, query streaming, value rendering, and integration tests.
 - `src/schema.rs`: driver-specific columns, indexes, foreign keys, and definitions.
-- `src/session.rs`: cancellation, reconnecting, and transaction state.
+- `src/session.rs`: cancellation, reconnecting, transaction state, and read-only access.
+- `src/secrets.rs`: passwords in the system keyring.
 - `src/sql.rs`: SQL tokenizer and statement splitter.
 - `src/redis_db.rs`: bounded SCAN browser, pipelined metadata, typed previews, Redis commands, and integration tests.
 - `src/redis_browser.rs`: key filters, TTL predicates, namespace grouping, and sorting.
 
-The implementation follows standard Cargo layout and Rustfmt/Clippy defaults, using Ratatui, ratatui-textarea, Crossterm, SQLx, redis-rs, and arboard.
+The implementation follows standard Cargo layout and Rustfmt/Clippy defaults, using Ratatui, ratatui-textarea, Crossterm, SQLx, redis-rs, keyring, and arboard.
 
 The Redis browser interaction design was informed by Redis Insight’s public `KeysHeader`, `KeysSummary`, and `KeyDetailsHeader` components; this TUI uses its own Rust implementation.

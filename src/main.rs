@@ -5,6 +5,7 @@ mod db;
 mod redis_browser;
 mod redis_db;
 mod schema;
+mod secrets;
 mod session;
 mod sql;
 
@@ -18,6 +19,20 @@ use crossterm::{
 };
 use std::{io, time::Duration};
 
+const HELP: &str = "\
+dbrust: terminal workbench for PostgreSQL, MySQL, SQLite, Redis, Valkey, and KeyDB
+
+Usage: dbrust [URL | NAME]
+
+  URL    Connect directly, for example postgres://alice@localhost/app.
+         Leave the password out to keep it out of your shell history.
+  NAME   Connect to a saved connection by its name.
+
+  -h, --help      Show this help
+  -V, --version   Show the version
+
+Inside dbrust, F1 shows every shortcut and Ctrl+Q quits.";
+
 struct TerminalGuard;
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
@@ -27,17 +42,28 @@ impl Drop for TerminalGuard {
 }
 #[tokio::main]
 async fn main() -> Result<()> {
-    if std::env::args().any(|a| a == "--help" || a == "-h") {
-        println!(
-            "dbrust — terminal database workbench\n\nUsage: cargo run --release\n\nConnect to PostgreSQL, MySQL, SQLite, Redis, Valkey, or KeyDB using the startup form.\nF1 help · F5 execute · F2 connections · Ctrl+Q quit"
-        );
-        return Ok(());
-    }
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let target = match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+        [] => None,
+        ["--help" | "-h"] => {
+            println!("{HELP}");
+            return Ok(());
+        }
+        ["--version" | "-V"] => {
+            println!("dbrust {}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
+        [target] if !target.starts_with('-') => Some(target.to_owned()),
+        _ => anyhow::bail!("Unexpected arguments. Run `dbrust --help` for usage."),
+    };
     let history = connection::History::load()?;
     let mut terminal = ratatui::init();
     let _guard = TerminalGuard;
     execute!(io::stdout(), EnableMouseCapture, EnableBracketedPaste)?;
     let mut app = app::App::new(history);
+    if let Some(target) = target {
+        app.open(&target);
+    }
     let mut redraw = true;
     while !app.should_quit() {
         redraw |= app.poll();

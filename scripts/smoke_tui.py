@@ -96,7 +96,7 @@ with tempfile.TemporaryDirectory(prefix="dbrust-smoke-") as config:
         os.write(master, b"\r")
         wait_for("SQL editor")
         click(86, 39)  # Connections
-        wait_for("Select a saved connection")
+        wait_for("E edit")
         os.write(master, b"\x1b")
         wait_for("SQL editor")
         os.write(master, b"\x11")  # Ctrl+Q

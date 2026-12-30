@@ -11,6 +11,8 @@ const KEY_LIMIT: usize = 10_000;
 const PREVIEW_LIMIT: usize = 200;
 pub struct RedisStore {
     connection: MultiplexedConnection,
+    /// Accept only commands that are known to leave data and server settings unchanged.
+    pub read_only: bool,
     keys: BTreeMap<String, Vec<u8>>,
     cursor: u64,
     complete: bool,
@@ -45,6 +47,7 @@ impl RedisStore {
         let connection = Self::open(raw).await?;
         Ok(Self {
             connection,
+            read_only: false,
             keys: BTreeMap::new(),
             cursor: 0,
             complete: false,
@@ -217,6 +220,11 @@ impl RedisStore {
                 );
             }
         }
+        if self.read_only {
+            for args in &commands {
+                self.check_reads_only(args).await?;
+            }
+        }
         let start = Instant::now();
         let mut result = QueryResult {
             columns: vec!["Command".into(), "Response".into()],
@@ -238,6 +246,52 @@ impl RedisStore {
         }
         result.summary.elapsed_ms = start.elapsed().as_millis();
         Ok(result)
+    }
+    /// Redis has no read-only sessions, so ask the server what each command does.
+    async fn check_reads_only(&mut self, args: &[String]) -> Result<()> {
+        let name = args[0].to_ascii_lowercase();
+        let sub = args.get(1).map(|a| a.to_ascii_lowercase());
+        let sub = sub.as_deref().unwrap_or_default();
+        // Harmless commands that Redis does not mark as reading data.
+        let harmless = matches!(
+            (name.as_str(), sub),
+            (
+                "ping" | "echo" | "info" | "time" | "command" | "lastsave" | "role",
+                _
+            ) | ("config" | "slowlog", "get")
+                | ("slowlog", "len")
+                | ("client", "list" | "info" | "id" | "getname")
+                | ("latency", "latest" | "history" | "doctor")
+                | ("memory", "doctor" | "stats")
+                | ("acl", "whoami" | "list" | "getuser" | "users")
+                | ("cluster", "info" | "nodes" | "slots" | "shards")
+                | ("module" | "function", "list")
+        );
+        if harmless {
+            return Ok(());
+        }
+        let info: Vec<Value> = redis::cmd("COMMAND")
+            .arg("INFO")
+            .arg(&name)
+            .arg(format!("{name}|{sub}"))
+            .query_async(&mut self.connection)
+            .await
+            .context("Cannot check whether the command only reads data")?;
+        let reads = |entry: &Value| {
+            let Value::Array(entry) = entry else {
+                return false;
+            };
+            matches!(entry.get(2), Some(Value::Array(flags)) if flags.iter().any(
+                |flag| matches!(flag, Value::SimpleString(flag) if flag == "readonly")
+            ))
+        };
+        if !info.iter().any(reads) {
+            bail!(
+                "{} is blocked because this connection is read-only",
+                args[0].to_ascii_uppercase()
+            );
+        }
+        Ok(())
     }
     pub async fn inspect(&mut self, label: &str) -> Result<QueryResult> {
         let key = self
