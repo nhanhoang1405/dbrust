@@ -1,9 +1,12 @@
 //! The application shell: it routes input, runs database work, and lays out the screens.
 
+mod actions;
 mod form;
 mod grid;
+mod picker;
 mod popups;
 mod redis_panel;
+mod results;
 mod tables;
 #[cfg(test)]
 mod tests;
@@ -11,26 +14,30 @@ mod ui;
 
 use crate::{
     connection::{History, SavedConnection},
-    db::{Event, QueryResult, TableName},
+    db::{Event, QueryResult, Summary, TableName},
     redis_browser::{BrowserEntry, BrowserSnapshot, KeyFilter},
     schema::TableView,
     secrets::Keyring,
     session::{self, Cancel, Output, Report, Session, Transaction, Work},
+    sql::{self, Dialect},
 };
+use actions::Action;
 use anyhow::Result;
 use crossterm::event::{
     KeyCode, KeyEvent, KeyModifiers as M, MouseButton, MouseEvent, MouseEventKind,
 };
 use form::{ConnectionForm, FormAction, Request};
 use grid::Grid;
+use picker::{Picked, Picker};
 use popups::{Answer, Confirm, Help, Viewer};
 use ratatui::{prelude::*, widgets::*};
 use ratatui_textarea::{CursorMove, TextArea};
 use redis_panel::{Control, FilterAction, FilterForm, RedisPanel};
-use std::sync::Arc;
+use results::{Results, tab_name};
+use std::{ops::Range, sync::Arc};
 use tables::TableBrowser;
 use tokio::sync::{Mutex, mpsc};
-use ui::{ACCENT, button, centered, click_text, field, input, muted, panel, selected_text};
+use ui::{ACCENT, button, click_text, field, input, muted, panel, selected_text};
 
 enum Message {
     Connected(Result<Connected, ConnectError>, SavedConnection),
@@ -63,6 +70,33 @@ struct Job {
     cancel: Cancel,
     /// A result set has started to arrive.
     received: bool,
+    /// Which part of a longer script this runs, for the status line.
+    part: String,
+    /// The running statement, how many have started, and how many there are.
+    statement: String,
+    started: usize,
+    total: usize,
+}
+impl Job {
+    fn new(task: Task, cancel: Cancel) -> Self {
+        Self {
+            task,
+            cancel,
+            received: false,
+            part: String::new(),
+            statement: String::new(),
+            started: 0,
+            total: 0,
+        }
+    }
+}
+/// Text typed to search one panel.
+struct Search {
+    pane: Focus,
+    text: TextArea<'static>,
+    applied: String,
+    /// Where the editor's cursor was, so that a longer text can match earlier again.
+    origin: (usize, usize),
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Focus {
@@ -79,7 +113,7 @@ impl Focus {
 enum Popup {
     Value(Viewer),
     Filters(Box<FilterForm>),
-    Find(Box<TextArea<'static>>),
+    Actions(Box<Picker>, Vec<Action>),
     AllowWrites(Confirm),
 }
 
@@ -98,9 +132,11 @@ pub struct App {
     /// Present while connected to a Redis-compatible server, in place of `tables`.
     redis: Option<RedisPanel>,
     editor: TextArea<'static>,
-    grid: Grid,
+    results: Results,
     /// The table or key shown in the results panel.
     active_object: String,
+    dialect: Dialect,
+    search: Option<Search>,
     popup: Option<Popup>,
     /// Opens above any other popup.
     help: Option<Help>,
@@ -135,8 +171,10 @@ impl App {
             tables: TableBrowser::default(),
             redis: None,
             editor: input("SELECT 1 AS hello;", false),
-            grid: Grid::default(),
+            results: Results::default(),
             active_object: String::new(),
+            dialect: Dialect::Postgres,
+            search: None,
             popup: None,
             help: None,
             status,
@@ -200,24 +238,49 @@ impl App {
         }
         changed
     }
+    fn grid(&self, name: &str) -> Grid {
+        Grid::new(name, self.redis.is_some())
+    }
+    /// Removes the previous run's tabs before the first result of this one.
+    fn new_results(&mut self) {
+        let received = match &mut self.job {
+            Some(job) => std::mem::replace(&mut job.received, true),
+            None => false,
+        };
+        if !received {
+            self.results.reset(self.grid(""));
+        }
+    }
     /// Shows part of a result while the rest is still loading.
     fn receive(&mut self, event: Event) {
         let skipped = match event {
+            Event::Statement(statement) => {
+                if let Some(job) = &mut self.job {
+                    job.started += 1;
+                    job.statement = statement;
+                    if job.total > 1 {
+                        let what = format!("Executing statement {} of {}…", job.started, job.total);
+                        self.running(&what);
+                    }
+                }
+                return;
+            }
             Event::Columns(columns) => {
-                self.grid.show(QueryResult {
+                self.new_results();
+                let statement = self.job.as_ref().map_or("", |job| &job.statement);
+                let mut grid = self.grid(&tab_name(statement));
+                grid.show(QueryResult {
                     columns,
                     ..Default::default()
                 });
-                if let Some(job) = &mut self.job {
-                    job.received = true;
-                }
+                self.results.push(grid);
                 return;
             }
             Event::Skipped(n) => n,
             Event::Rows(_) => 0,
         };
-        self.grid.result.apply(event);
-        let rows = self.grid.result.rows.len() as u64 + skipped;
+        self.results.apply(event);
+        let rows = self.results.result.rows.len() as u64 + skipped;
         self.running(&format!("Received {rows} rows…"));
     }
     fn running(&mut self, what: &str) {
@@ -231,14 +294,14 @@ impl App {
         let status = match report.outcome {
             Ok(Output::Done(summary)) => {
                 if !job.received {
-                    self.grid.clear();
+                    self.results.reset(self.grid(""));
                 }
-                self.grid.result.summary = summary;
-                self.summary()
+                format!("{}{}", job.part, self.summary(summary))
             }
             Ok(Output::Whole(result)) => {
+                let summary = result.summary;
                 self.show_result(result);
-                self.summary()
+                format!("{}{}", job.part, self.summary(summary))
             }
             Ok(Output::Tables {
                 tables,
@@ -259,15 +322,17 @@ impl App {
                 "Writes are allowed until you disconnect. Alt+W blocks them again.".into()
             }
             Err(_) if report.cancelled && job.received => {
-                self.grid.result.truncated = true;
+                self.results.result.truncated = true;
                 format!(
                     "Cancelled. Showing the {} rows received before that.",
-                    self.grid.result.rows.len()
+                    self.results.result.rows.len()
                 )
             }
             Err(_) if report.cancelled => {
                 if job.task == Task::Query {
-                    self.grid.fail("Cancelled before any rows arrived.".into());
+                    self.results.reset(self.grid(""));
+                    self.results
+                        .fail("Cancelled before any rows arrived.".into());
                 }
                 "Cancelled.".into()
             }
@@ -278,7 +343,12 @@ impl App {
             Err(e) => {
                 let error = session::error_text(&e);
                 let words = error.to_ascii_lowercase().replace(['-', ' '], "");
-                self.grid.fail(error);
+                let mut grid = self.grid("Error");
+                grid.fail(error);
+                if !job.received {
+                    self.results.reset(self.grid(""));
+                }
+                self.results.push(grid);
                 if self.state.read_only && words.contains("readonly") {
                     "Blocked: this connection is read-only. Alt+W allows writes.".into()
                 } else {
@@ -291,15 +361,17 @@ impl App {
             None => status,
         };
     }
-    fn summary(&self) -> String {
-        let result = &self.grid.result;
+    fn summary(&self, summary: Summary) -> String {
+        let rows = match self.results.tab_count() {
+            0 | 1 => format!("{} rows", self.results.result.rows.len()),
+            n => format!("{n} results"),
+        };
         format!(
-            "{} rows · {} affected · {} ms · {} statement(s){}",
-            result.rows.len(),
-            result.summary.affected,
-            result.summary.elapsed_ms,
-            result.summary.statements,
-            if result.truncated {
+            "{rows} · {} affected · {} ms · {} statement(s){}",
+            summary.affected,
+            summary.elapsed_ms,
+            summary.statements,
+            if self.results.any_truncated() {
                 " · preview limited"
             } else {
                 ""
@@ -314,11 +386,10 @@ impl App {
         self.redis = redis.then(|| RedisPanel::new(connected.snapshot));
         self.tables = TableBrowser::new(if redis { vec![] } else { connected.tables });
         self.state = connected.session.state();
+        self.dialect = connected.session.dialect();
         self.session = Some(Arc::new(Mutex::new(connected.session)));
-        self.grid = Grid {
-            wide_last_column: redis,
-            ..Default::default()
-        };
+        self.results.reset(self.grid(""));
+        self.search = None;
         self.active_object.clear();
         self.popup = None;
         self.connecting = false;
@@ -364,7 +435,8 @@ impl App {
                 redis.inspect(&mut result);
             }
         }
-        self.grid.show(result);
+        self.results.reset(self.grid(""));
+        self.results.show(result);
     }
     fn connect(&mut self) -> Result<()> {
         if self.busy() {
@@ -375,11 +447,7 @@ impl App {
             return Ok(());
         };
         let (cancel, mut signal) = session::cancellation();
-        self.job = Some(Job {
-            task: Task::Connect,
-            cancel,
-            received: false,
-        });
+        self.job = Some(Job::new(Task::Connect, cancel));
         self.running("Connecting… (15 second timeout)");
         let (keyring, tx) = (self.keyring.clone(), self.tx.clone());
         tokio::spawn(async move {
@@ -417,11 +485,7 @@ impl App {
             return;
         };
         let (cancel, signal) = session::cancellation();
-        self.job = Some(Job {
-            task,
-            cancel,
-            received: false,
-        });
+        self.job = Some(Job::new(task, cancel));
         self.running(status);
         let tx = self.tx.clone();
         tokio::spawn(async move {
@@ -440,17 +504,75 @@ impl App {
             };
         }
     }
-    fn run_query(&mut self) {
+    /// Runs the selection or the statement at the cursor, or the whole editor.
+    fn run(&mut self, everything: bool) {
         if self.busy() {
             return;
         }
+        let text = self.editor.lines().join("\n");
+        let (ranges, partial) = self.script(&text, everything);
+        let part = match ranges.first() {
+            Some(first) if partial => {
+                format!("Line {} · ", text[..first.start].matches('\n').count() + 1)
+            }
+            _ => String::new(),
+        };
         self.tables.view = TableView::Records;
         self.active_object.clear();
         if let Some(redis) = &mut self.redis {
             redis.clear_value();
         }
-        let script = self.editor.lines().join("\n");
-        self.start(Task::Query, Work::Script(script), "Executing…");
+        let total = ranges.len();
+        self.start(
+            Task::Query,
+            Work::Script { text, ranges },
+            &format!("{part}Executing…"),
+        );
+        if let Some(job) = &mut self.job {
+            job.part = part;
+            job.total = total;
+        }
+    }
+    /// The parts of `text` to run, and whether that leaves some of it out.
+    fn script(&self, text: &str, everything: bool) -> (Vec<Range<usize>>, bool) {
+        // Converts a row and character column to a byte offset.
+        let offset = |(row, column): (usize, usize)| {
+            let lines = self.editor.lines();
+            let before: usize = lines[..row].iter().map(|line| line.len() + 1).sum();
+            let in_line: usize = lines[row].chars().take(column).map(char::len_utf8).sum();
+            before + in_line
+        };
+        let split = |part: Range<usize>| -> Vec<Range<usize>> {
+            let start = part.start;
+            let text = &text[part];
+            let ranges = if self.redis.is_some() {
+                command_lines(text)
+            } else {
+                sql::statements(text, self.dialect)
+            };
+            let moved = ranges.into_iter();
+            moved.map(|r| r.start + start..r.end + start).collect()
+        };
+        let all = split(0..text.len());
+        if everything {
+            return (all, false);
+        }
+        let selection = self.editor.selection_range().filter(|(a, b)| a != b);
+        let ranges = if let Some((from, to)) = selection {
+            split(offset(from)..offset(to))
+        } else {
+            let cursor = self.editor.cursor();
+            let cursor = offset((cursor.0, cursor.1));
+            let current = if self.redis.is_some() {
+                let started = all.iter().rfind(|line| line.start <= cursor);
+                started.or(all.first()).cloned()
+            } else {
+                sql::statement_at(text, self.dialect, cursor)
+            };
+            current.into_iter().collect()
+        };
+        let partial = ranges != all;
+        (ranges, partial)
     }
     /// Reloads the table list, or continues a Redis scan. `restart` starts that scan over.
     fn refresh(&mut self, restart: bool) {
@@ -502,7 +624,7 @@ impl App {
             return;
         };
         self.active_object = table.label();
-        self.grid.clear();
+        self.results.reset(self.grid(""));
         let status = format!("Loading {} · {what}…", self.active_object);
         let view = self.tables.view;
         self.start(Task::Query, Work::Inspect(table, view), &status);
@@ -511,7 +633,7 @@ impl App {
         if self.busy() || self.redis.is_some() {
             return;
         }
-        if self.tables.tables.is_empty() {
+        if self.tables.selected().is_none() {
             self.status = "Select a table first.".into();
             return;
         }
@@ -535,6 +657,164 @@ impl App {
         self.status = "Preview query added to the editor. Ctrl+Z removes it.".into();
     }
 
+    // --- Actions and search ---
+
+    /// The action behind a workspace shortcut.
+    fn shortcut(&self, key: KeyEvent) -> Option<Action> {
+        let shift = key.modifiers.contains(M::SHIFT);
+        let alt = key.modifiers.contains(M::ALT);
+        let control = key.modifiers.contains(M::CONTROL);
+        let redis = self.redis.is_some();
+        let typing = self.focus == Focus::Editor;
+        Some(match key.code {
+            KeyCode::F(2) => Action::Connections,
+            KeyCode::F(3) if redis && shift => Action::Rescan,
+            KeyCode::F(3) => Action::Refresh,
+            KeyCode::F(5) if shift => Action::RunAll,
+            KeyCode::F(5) => Action::Run,
+            KeyCode::Enter if control => Action::Run,
+            KeyCode::F(4) if redis => Action::FilterKeys,
+            KeyCode::F(6) if redis => Action::KeyTree,
+            KeyCode::F(7) if redis => Action::SortKeys,
+            KeyCode::F(8) if redis => Action::ReverseKeys,
+            KeyCode::F(9) if redis => Action::FilterValue,
+            KeyCode::F(6) if shift => Action::PreviousView,
+            KeyCode::F(6) => Action::NextView,
+            KeyCode::Char('w' | 'W') if alt => Action::ToggleWrites,
+            KeyCode::Char(c @ '1'..='5') if !redis && (alt || !typing) => {
+                Action::View(TableView::ALL[c as usize - '1' as usize])
+            }
+            KeyCode::Char('/') if !typing => Action::Search,
+            KeyCode::Char('[') if self.focus == Focus::Results => Action::PreviousResult,
+            KeyCode::Char(']') if self.focus == Focus::Results => Action::NextResult,
+            KeyCode::Char('e' | 'E') if self.focus == Focus::Browser && !redis => {
+                Action::EditPreview
+            }
+            _ => return None,
+        })
+    }
+    fn act(&mut self, action: Action) {
+        match action {
+            Action::Run => self.run(false),
+            Action::RunAll => self.run(true),
+            Action::Connections if self.busy() => {}
+            Action::Connections => {
+                self.connecting = true;
+                self.status = "Choose another connection. Esc returns to the workspace.".into();
+            }
+            Action::Refresh => self.refresh(false),
+            Action::ToggleWrites => self.toggle_writes(),
+            Action::Search => self.start_search(self.focus),
+            Action::FindInEditor => {
+                self.focus = Focus::Editor;
+                self.start_search(Focus::Editor);
+            }
+            Action::EditPreview => self.edit_preview_query(),
+            Action::View(view) => self.show_view(view),
+            Action::NextView => self.show_view(self.tables.view_after(1)),
+            Action::PreviousView => self.show_view(self.tables.view_after(4)),
+            Action::NextResult => self.results.step(true),
+            Action::PreviousResult => self.results.step(false),
+            Action::FilterKeys => self.redis_control(Control::Filter(0)),
+            Action::ClearKeyFilters => self.redis_control(Control::ClearFilters),
+            Action::Rescan => self.redis_control(Control::Rescan),
+            Action::KeyTree => self.redis_control(Control::Tree),
+            Action::SortKeys => self.redis_control(Control::Sort),
+            Action::ReverseKeys => self.redis_control(Control::Order),
+            Action::FilterValue => self.redis_control(Control::Find),
+            Action::Help => self.help = Some(Help::default()),
+            Action::Quit => self.quit = true,
+        }
+    }
+    fn start_search(&mut self, pane: Focus) {
+        let text = match pane {
+            Focus::Results => self.results.filter().to_owned(),
+            Focus::Browser | Focus::Editor => String::new(),
+        };
+        let cursor = self.editor.cursor();
+        let mut text = input(&text, false);
+        text.move_cursor(CursorMove::End);
+        self.search = Some(Search {
+            pane,
+            text,
+            applied: String::new(),
+            origin: (cursor.0, cursor.1),
+        });
+    }
+    /// Applies the typed search text, if it changed.
+    fn update_search(&mut self) {
+        let Some(search) = &mut self.search else {
+            return;
+        };
+        let text = search.text.lines()[0].clone();
+        if text == search.applied {
+            return;
+        }
+        search.applied.clone_from(&text);
+        match (search.pane, &mut self.redis) {
+            (Focus::Browser, Some(redis)) => redis.set_search(&text),
+            (Focus::Browser, None) => self.tables.set_search(&text),
+            (Focus::Results, _) => self.results.set_filter(&text),
+            (Focus::Editor, _) => {
+                let (row, column) = search.origin;
+                self.editor.cancel_selection();
+                self.editor
+                    .move_cursor(CursorMove::Jump(row as u16, column as u16));
+                let _ = self.editor.set_search_pattern(literal_pattern(&text));
+                if !text.is_empty() && !self.editor.search_forward(true) {
+                    self.status = format!("{text:?} is not in the editor.");
+                }
+            }
+        }
+    }
+    /// Closes the search bar. Only a results filter stays, because it can be seen and cleared.
+    fn close_search(&mut self, keep: bool) {
+        let Some(search) = self.search.take() else {
+            return;
+        };
+        match (search.pane, &mut self.redis) {
+            (Focus::Browser, Some(redis)) => redis.set_search(""),
+            (Focus::Browser, None) => self.tables.set_search(""),
+            (Focus::Results, _) if !keep => self.results.set_filter(""),
+            (Focus::Results, _) => {}
+            (Focus::Editor, _) => {
+                let _ = self.editor.set_search_pattern("");
+            }
+        }
+    }
+    /// Handles a key while the search bar is open. Returns false to let the workspace have it.
+    fn search_key(&mut self, key: KeyEvent) -> bool {
+        let Some(search) = &mut self.search else {
+            return false;
+        };
+        let pane = search.pane;
+        match (key.code, pane) {
+            (KeyCode::Esc, _) => self.close_search(false),
+            (KeyCode::F(_) | KeyCode::Tab | KeyCode::BackTab, _) => {
+                self.close_search(true);
+                return false;
+            }
+            (KeyCode::Enter, Focus::Results) => self.close_search(true),
+            (KeyCode::Enter, Focus::Browser) => {
+                self.browser_key(key);
+                self.close_search(true);
+            }
+            (KeyCode::Enter | KeyCode::Down, Focus::Editor) => {
+                self.editor.search_forward(false);
+            }
+            (KeyCode::Up, Focus::Editor) => {
+                self.editor.search_back(false);
+            }
+            (KeyCode::Up | KeyCode::Down | KeyCode::PageUp | KeyCode::PageDown, _) => {
+                return false;
+            }
+            _ => {
+                search.text.input(key);
+            }
+        }
+        true
+    }
+
     // --- Text and clipboard ---
 
     /// The text field that currently receives typing.
@@ -544,21 +824,30 @@ impl App {
         }
         match &mut self.popup {
             Some(Popup::Value(_) | Popup::AllowWrites(_)) => None,
-            Some(Popup::Find(text)) => Some(text),
+            Some(Popup::Actions(picker, _)) => Some(picker.text()),
             Some(Popup::Filters(form)) => form.active_text(),
             None if self.connecting => self.form.active_text(),
+            None if self.search.is_some() => self.search.as_mut().map(|s| &mut s.text),
             None if self.focus == Focus::Editor => Some(&mut self.editor),
             None => None,
         }
     }
     pub fn paste(&mut self, value: &str) {
-        let multiline = !self.connecting && self.popup.is_none();
+        let multiline = !self.connecting && self.popup.is_none() && self.search.is_none();
         if let Some(text) = self.active_text() {
             if multiline {
                 text.insert_str(value);
             } else {
                 text.insert_str(value.replace(['\r', '\n'], ""));
             }
+        }
+        self.text_changed();
+    }
+    /// Updates lists that depend on a text field.
+    fn text_changed(&mut self) {
+        self.update_search();
+        if let Some(Popup::Actions(picker, _)) = &mut self.popup {
+            picker.search();
         }
     }
     fn copy_text(&mut self) -> Option<String> {
@@ -584,14 +873,18 @@ impl App {
     fn result_text(&self) -> Option<String> {
         let document = self.redis.as_ref().and_then(RedisPanel::document);
         match document {
-            Some(document) if self.grid.error.is_none() => Some(document.clone()),
-            _ => self.grid.selected_text(),
+            Some(document) if self.results.error.is_none() => Some(document.clone()),
+            _ => self.results.selected_text(),
         }
     }
 
     // --- Input ---
 
     pub fn key(&mut self, key: KeyEvent) {
+        self.route_key(key);
+        self.text_changed();
+    }
+    fn route_key(&mut self, key: KeyEvent) {
         if key.modifiers.contains(M::CONTROL)
             && let KeyCode::Char(c) = key.code
             && self.control_key(c.to_ascii_lowercase())
@@ -618,7 +911,7 @@ impl App {
             }
         } else if self.popup.is_some() {
             self.popup_key(key);
-        } else {
+        } else if !self.search_key(key) {
             self.workspace_key(key);
         }
     }
@@ -626,6 +919,18 @@ impl App {
     fn control_key(&mut self, c: char) -> bool {
         match c {
             'q' => self.quit = true,
+            'p' | 'f' if self.connecting || self.help.is_some() || self.popup.is_some() => {
+                return false;
+            }
+            'p' => {
+                self.close_search(true);
+                let (picker, actions) = actions::list(self.redis.is_some());
+                self.popup = Some(Popup::Actions(Box::new(picker), actions));
+            }
+            'f' => {
+                self.close_search(true);
+                self.act(Action::FindInEditor);
+            }
             'c' => match self.copy_text() {
                 Some(text) => self.clipboard.copy(text),
                 None => self.status = "Select a cell, key, or text field to copy.".into(),
@@ -708,20 +1013,21 @@ impl App {
                     self.start(Task::Access, Work::SetReadOnly(false), "Allowing writes…");
                 }
             }
-            Some(Popup::Find(text)) => match key.code {
-                KeyCode::Esc => self.popup = None,
-                KeyCode::Enter => {
-                    let query = text.lines()[0].clone();
-                    self.popup = None;
-                    if let Some(redis) = &mut self.redis {
-                        redis.find_value(&query, &mut self.grid);
-                    }
-                }
-                _ => {
-                    text.input(key);
-                }
-            },
+            Some(Popup::Actions(picker, _)) => {
+                let picked = picker.key(key);
+                self.picked(picked);
+            }
             None => {}
+        }
+    }
+    fn picked(&mut self, picked: Picked) {
+        if picked == Picked::Nothing {
+            return;
+        }
+        if let Some(Popup::Actions(_, actions)) = self.popup.take()
+            && let Picked::Item(i) = picked
+        {
+            self.act(actions[i]);
         }
     }
     fn filter_action(&mut self, action: FilterAction) {
@@ -763,52 +1069,25 @@ impl App {
             Control::Sort => redis.next_sort(),
             Control::Order => redis.reverse_order(),
             Control::Find => {
-                self.popup = Some(Popup::Find(Box::new(input(&redis.value_query, false))))
+                self.focus = Focus::Results;
+                self.start_search(Focus::Results);
             }
         }
     }
     fn workspace_key(&mut self, key: KeyEvent) {
-        let shift = key.modifiers.contains(M::SHIFT);
-        if self.redis.is_some() {
-            let control = match key.code {
-                KeyCode::F(3) if shift => Some(Control::Rescan),
-                KeyCode::F(4) => Some(Control::Filter(0)),
-                KeyCode::F(6) => Some(Control::Tree),
-                KeyCode::F(7) => Some(Control::Sort),
-                KeyCode::F(8) => Some(Control::Order),
-                KeyCode::F(9) => Some(Control::Find),
-                _ => None,
-            };
-            if let Some(control) = control {
-                return self.redis_control(control);
-            }
-        } else {
-            match key.code {
-                KeyCode::F(6) => {
-                    return self.show_view(self.tables.view_after(if shift { 4 } else { 1 }));
-                }
-                KeyCode::Char(c @ '1'..='5')
-                    if self.focus != Focus::Editor || key.modifiers.contains(M::ALT) =>
-                {
-                    return self.show_view(TableView::ALL[c as usize - '1' as usize]);
-                }
-                _ => {}
-            }
+        if let Some(action) = self.shortcut(key) {
+            return self.act(action);
         }
+        let shift = key.modifiers.contains(M::SHIFT);
         match key.code {
-            KeyCode::F(2) if !self.busy() => {
-                self.connecting = true;
-                self.status = "Choose another connection. Esc returns to the workspace.".into();
-            }
-            KeyCode::Char('w' | 'W') if key.modifiers.contains(M::ALT) => self.toggle_writes(),
-            KeyCode::F(3) => self.refresh(false),
-            KeyCode::F(5) => self.run_query(),
-            KeyCode::Enter if key.modifiers.contains(M::CONTROL) => self.run_query(),
             KeyCode::Tab | KeyCode::BackTab => {
                 let back = key.code == KeyCode::BackTab || shift;
                 self.focus = self.focus.after(if back { 2 } else { 1 });
             }
             KeyCode::Esc if self.busy() => self.cancel(),
+            KeyCode::Esc if self.focus == Focus::Results && !self.results.filter().is_empty() => {
+                self.results.set_filter("");
+            }
             KeyCode::Esc => {
                 self.focus = Focus::Browser;
                 self.status.clear();
@@ -834,16 +1113,19 @@ impl App {
                 Focus::Results if key.code == KeyCode::Enter => {
                     self.popup = self.result_text().map(|t| Popup::Value(Viewer::new(t)))
                 }
-                Focus::Results => self.grid.key(key),
+                Focus::Results => self.results.key(key),
             },
         }
     }
     fn browser_key(&mut self, key: KeyEvent) {
+        let moved = match &mut self.redis {
+            Some(redis) => redis.list.key(key.code, redis.entries().len()),
+            None => self.tables.list.key(key.code, self.tables.len()),
+        };
+        if moved {
+            return;
+        }
         match (key.code, &mut self.redis) {
-            (KeyCode::Up, Some(redis)) => redis.list.up(),
-            (KeyCode::Up, None) => self.tables.list.up(),
-            (KeyCode::Down, Some(redis)) => redis.list.down(redis.entries().len()),
-            (KeyCode::Down, None) => self.tables.list.down(self.tables.tables.len()),
             (KeyCode::Enter, _) => {
                 self.preview();
                 if self.busy() {
@@ -851,7 +1133,6 @@ impl App {
                 }
             }
             (KeyCode::Backspace, Some(redis)) if redis.tree => redis.namespace_up(),
-            (KeyCode::Char('e' | 'E'), None) => self.edit_preview_query(),
             (KeyCode::Left, None) => self.show_view(self.tables.view_after(4)),
             (KeyCode::Right, None) => self.show_view(self.tables.view_after(1)),
             _ => {}
@@ -868,7 +1149,7 @@ impl App {
                 self.tables.list.scroll(dy, dx, &labels);
             }
             (Focus::Editor, _) => self.editor.scroll((dy, dx)),
-            (Focus::Results, _) => self.grid.scroll(dy, dx),
+            (Focus::Results, _) => self.results.scroll(dy, dx),
         }
     }
     pub fn mouse(&mut self, mouse: MouseEvent) {
@@ -896,7 +1177,11 @@ impl App {
                     let action = form.click(point);
                     self.filter_action(action);
                 }
-                Popup::Filters(_) | Popup::Find(_) | Popup::AllowWrites(_) => {}
+                Popup::Actions(picker, _) => {
+                    let picked = picker.mouse(mouse);
+                    self.picked(picked);
+                }
+                Popup::Filters(_) | Popup::AllowWrites(_) => {}
             }
         } else {
             self.workspace_mouse(mouse, point);
@@ -908,7 +1193,7 @@ impl App {
         match mouse.kind {
             MouseEventKind::Down(MouseButton::Left) => self.click(point, pane),
             MouseEventKind::Drag(MouseButton::Left) => {
-                if !self.grid.drag_scrollbar(point) && pane == Some(Focus::Editor) {
+                if !self.results.drag_scrollbar(point) && pane == Some(Focus::Editor) {
                     click_text(&mut self.editor, self.panes[1], point);
                 }
             }
@@ -932,6 +1217,7 @@ impl App {
         }
     }
     fn click(&mut self, point: Position, pane: Option<Focus>) {
+        self.close_search(true);
         if let Some(control) = self.redis.as_ref().and_then(|r| r.control_at(point)) {
             return self.redis_control(control);
         }
@@ -940,7 +1226,11 @@ impl App {
         {
             return self.show_view(view);
         }
-        if self.grid.drag_scrollbar(point) {
+        if self.results.click_tab(point) {
+            self.focus = Focus::Results;
+            return;
+        }
+        if self.results.drag_scrollbar(point) {
             return;
         }
         if let Some(i) = self.buttons.iter().position(|r| r.contains(point)) {
@@ -957,7 +1247,7 @@ impl App {
             Focus::Browser => {
                 match &mut self.redis {
                     Some(redis) => redis.list.click(point.y, redis.entries().len()),
-                    None => self.tables.list.click(point.y, self.tables.tables.len()),
+                    None => self.tables.list.click(point.y, self.tables.len()),
                 }
                 self.preview();
             }
@@ -966,7 +1256,7 @@ impl App {
                 click_text(&mut self.editor, self.panes[1], point);
                 self.editor.start_selection();
             }
-            Focus::Results => self.grid.click(point),
+            Focus::Results => self.results.click(point),
         }
     }
 
@@ -1013,12 +1303,7 @@ impl App {
             Some(Popup::Value(viewer)) => viewer.draw(frame, area),
             Some(Popup::Filters(form)) => form.draw(frame, area),
             Some(Popup::AllowWrites(confirm)) => confirm.draw(frame, area),
-            Some(Popup::Find(text)) => {
-                let popup = centered(area, 70, 5);
-                frame.render_widget(Clear, popup);
-                let title = " Find in loaded values · Enter apply · blank clears · Esc cancel ";
-                field(frame, popup, text, title, true);
-            }
+            Some(Popup::Actions(picker, _)) => picker.draw(frame, area),
             None => {}
         }
         if let Some(help) = &mut self.help {
@@ -1054,13 +1339,13 @@ impl App {
             ["Tab / ↑↓ fields · F2 method", "Enter connect · Ctrl+Q quit"]
         } else if shortcuts.width >= 48 {
             [
-                "Ctrl+Enter run · Tab focus · Ctrl+Q quit",
-                "Ctrl+C copy · Ctrl+V paste · Shift+arrows scroll",
+                "Ctrl+Enter run · Ctrl+P actions · Ctrl+Q quit",
+                "Tab focus · / search · Ctrl+C copy · Ctrl+V paste",
             ]
         } else if shortcuts.width >= 26 {
-            ["Ctrl+Enter run · Ctrl+Q", "Ctrl+C copy · Ctrl+V paste"]
+            ["Ctrl+Enter run · Ctrl+Q", "Ctrl+P actions · / search"]
         } else if shortcuts.width >= 10 {
-            ["Ctrl+Enter", "Ctrl+Q"]
+            ["Ctrl+P all", "Ctrl+Q"]
         } else {
             ["Ctrl+Q", ""]
         };
@@ -1107,6 +1392,29 @@ impl App {
             }
         }
         self.draw_badges(frame, editor);
+        self.draw_search(frame);
+    }
+    /// Draws the search bar over the title of the searched panel.
+    fn draw_search(&mut self, frame: &mut Frame) {
+        let Some(search) = &mut self.search else {
+            return;
+        };
+        let pane = self.panes[search.pane as usize];
+        let area = Rect::new(pane.x + 1, pane.y, pane.width.saturating_sub(2), 1);
+        let prompt = match search.pane {
+            Focus::Browser => "/",
+            Focus::Editor => " Find: ",
+            Focus::Results => " Filter loaded rows: ",
+        };
+        let [label, text] = Layout::horizontal([
+            Constraint::Length(prompt.chars().count() as u16),
+            Constraint::Min(0),
+        ])
+        .areas(area);
+        frame.render_widget(Clear, area);
+        frame.render_widget(Paragraph::new(prompt).style(ui::selected()), label);
+        search.text.set_cursor_style(Style::default().reversed());
+        frame.render_widget(&search.text, text);
     }
     /// Draws connection states that must never go unnoticed on the editor's bottom border.
     fn draw_badges(&self, frame: &mut Frame, editor: Rect) {
@@ -1157,8 +1465,12 @@ impl App {
             Some(_) => "Key / command results",
             None => self.tables.view.label(),
         };
-        let mut block = panel(&format!(" {kind} · {shown} "), self.focus == Focus::Results);
-        if let Some(title) = self.grid.title() {
+        let title = match self.results.filter_note() {
+            Some(note) => format!(" {note} · Esc clears "),
+            None => format!(" {kind} · {shown} "),
+        };
+        let mut block = panel(&title, self.focus == Focus::Results);
+        if let Some(title) = self.results.title() {
             block = block.title_bottom(title);
         }
         frame.render_widget(block, area);
@@ -1168,12 +1480,18 @@ impl App {
                 redis.draw_key_info(frame, inner),
                 "Select a key to inspect its value, or run a command.",
             ),
+            None if self.results.draw_tabs(frame, inner) => {
+                self.tables.tabs.clear();
+                let below = inner.y + 1;
+                let rest = Rect::new(inner.x, below, inner.width, inner.height.saturating_sub(1));
+                (rest, "")
+            }
             None => (
                 self.tables.draw_tabs(frame, inner),
                 "Run a query to see results here.",
             ),
         };
-        self.grid.draw(frame, inner, hint);
+        self.results.draw(frame, inner, hint);
     }
 }
 
@@ -1214,4 +1532,27 @@ async fn open(
             ConnectError::Failed(text)
         }
     })
+}
+/// The non-blank lines of a Redis script. Each holds one command.
+fn command_lines(text: &str) -> Vec<Range<usize>> {
+    let mut at = 0;
+    let mut out = vec![];
+    for line in text.split('\n') {
+        if !line.trim().is_empty() {
+            out.push(at..at + line.len());
+        }
+        at += line.len() + 1;
+    }
+    out
+}
+/// A case-insensitive pattern that matches exactly this text.
+fn literal_pattern(text: &str) -> String {
+    if text.is_empty() {
+        return String::new();
+    }
+    let escaped = text.chars().flat_map(|c| {
+        let escape = c.is_ascii_punctuation().then_some('\\');
+        escape.into_iter().chain([c])
+    });
+    "(?i)".chars().chain(escaped).collect()
 }

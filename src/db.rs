@@ -111,6 +111,8 @@ fn column_info<C: Column>(columns: &[C]) -> Vec<ColumnInfo> {
 /// Results of a running statement, sent as they arrive.
 #[derive(Debug)]
 pub enum Event {
+    /// The next statement of a script starts.
+    Statement(String),
     /// A new result set starts, replacing the previous one.
     Columns(Vec<ColumnInfo>),
     Rows(Vec<Vec<Cell>>),
@@ -151,6 +153,7 @@ impl QueryResult {
             }
             Event::Rows(rows) => self.rows.extend(rows),
             Event::Skipped(_) => self.truncated = true,
+            Event::Statement(_) => {}
         }
     }
 }
@@ -281,8 +284,18 @@ macro_rules! run {
         {
             sink(Event::Columns(column_info(description.columns())));
         }
-        affected
+        // PostgreSQL counts selected rows here, and SQLite repeats an earlier count.
+        if any_columns && !sql::contains_word($sql, $dialect, "RETURNING") {
+            0
+        } else {
+            affected
+        }
     }};
+}
+async fn sqlite_changes(connection: &mut sqlx::SqliteConnection) -> Result<i64> {
+    Ok(sqlx::query_scalar("SELECT total_changes()")
+        .fetch_one(connection)
+        .await?)
 }
 fn flush(sink: Sink<'_>, batch: &mut Vec<Vec<Cell>>, skipped: u64) {
     if !batch.is_empty() {
@@ -332,7 +345,15 @@ impl Database {
         let affected = match self {
             Self::Postgres(c) => run!(c, statement, dialect, postgres_cell, sink),
             Self::Mysql(c) => run!(c, statement, dialect, mysql_cell, sink),
-            Self::Sqlite(c) => run!(c, statement, dialect, sqlite_cell, sink),
+            Self::Sqlite(c) => {
+                let before = sqlite_changes(c).await?;
+                let affected = run!(c, statement, dialect, sqlite_cell, sink);
+                if sqlite_changes(c).await? == before {
+                    0
+                } else {
+                    affected
+                }
+            }
             Self::Redis(_) => bail!("Redis runs commands, not SQL statements"),
         };
         Ok(Summary {

@@ -60,7 +60,7 @@ with tempfile.TemporaryDirectory(prefix="dbrust-smoke-") as config:
         os.write(master, b"\x1b[200~" + url.encode() + b"\x1b[201~\r")
         wait_for("All types")
         os.write(master, b"\x01\x0b\x1b[200~SET smoke:json '{\"hello\":42}'\nPEXPIRE smoke:json 60000\x1b[201~")
-        os.write(master, b"\x1b[15~")
+        os.write(master, b"\x1b[15;2~")
         wait_for("2 rows")
         os.write(master, b"\x1bOS")  # F4
         wait_for("Redis filters")
@@ -71,9 +71,9 @@ with tempfile.TemporaryDirectory(prefix="dbrust-smoke-") as config:
         os.write(master, b"\r")
         wait_for("JSON / Text")
         os.write(master, b"\x1b[20~")  # F9
-        wait_for("Find in loaded values")
+        wait_for("Filter loaded rows")
         os.write(master, b"\x1b[200~hello\x1b[201~\r")
-        wait_for("loaded preview only")
+        wait_for("loaded rows · Esc")
         os.write(master, b"\r")
         wait_for("Full value")
         os.write(master, b"\x03")  # Ctrl+C copies full document

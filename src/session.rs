@@ -3,13 +3,15 @@
 
 use crate::{
     connection,
-    db::{Database, QueryResult, Sink, Summary, TableName},
+    db::{Database, Event, QueryResult, Sink, Summary, TableName},
     redis_browser::{BrowserSnapshot, KeyFilter},
     schema::{self, TableView},
-    sql,
+    sql::{self, Dialect},
 };
 use anyhow::{Context, Result, anyhow, bail};
+use sqlx::postgres::{PgDatabaseError, PgErrorPosition};
 use std::{
+    ops::Range,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -17,6 +19,7 @@ use std::{
     time::Duration,
 };
 use tokio::sync::watch;
+use unicode_width::UnicodeWidthStr;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -64,7 +67,11 @@ pub struct State {
 
 /// A unit of database work requested by the interface.
 pub enum Work {
-    Script(String),
+    /// Runs these parts of the editor text, in order.
+    Script {
+        text: String,
+        ranges: Vec<Range<usize>>,
+    },
     Inspect(TableName, TableView),
     Tables {
         filter: KeyFilter,
@@ -198,6 +205,9 @@ impl Session {
     pub fn is_redis(&self) -> bool {
         self.db.is_redis()
     }
+    pub fn dialect(&self) -> Dialect {
+        self.db.dialect()
+    }
     pub fn state(&self) -> State {
         self.state
     }
@@ -273,10 +283,13 @@ impl Session {
     }
     async fn work(&mut self, work: Work, sink: Sink<'_>) -> Result<Output> {
         match work {
-            Work::Script(script) if self.db.is_redis() => {
-                Ok(Output::Whole(self.db.execute(&script).await?))
+            Work::Script { text, ranges } if self.db.is_redis() => {
+                let commands: Vec<&str> = ranges.into_iter().map(|r| &text[r]).collect();
+                Ok(Output::Whole(self.db.execute(&commands.join("\n")).await?))
             }
-            Work::Script(script) => Ok(Output::Done(self.script(&script, sink).await?)),
+            Work::Script { text, ranges } => {
+                Ok(Output::Done(self.script(&text, ranges, sink).await?))
+            }
             Work::Inspect(table, view) => {
                 if let Database::Redis(store) = &mut self.db {
                     return Ok(Output::Whole(store.inspect(&table.name).await?));
@@ -308,29 +321,32 @@ impl Session {
         Ok(Output::AccessChanged)
     }
     /// Runs statements one at a time and stops at the first error.
-    async fn script(&mut self, script: &str, sink: Sink<'_>) -> Result<Summary> {
-        let dialect = self.db.dialect();
-        let statements = sql::statements(script, dialect);
-        if statements.is_empty() {
+    async fn script(
+        &mut self,
+        text: &str,
+        ranges: Vec<Range<usize>>,
+        sink: Sink<'_>,
+    ) -> Result<Summary> {
+        if ranges.is_empty() {
             bail!("Write a query first");
         }
-        let total = statements.len();
+        let total = ranges.len();
         let mut summary = Summary::default();
-        for (i, range) in statements.into_iter().enumerate() {
-            let done = self.statement(&script[range], &mut *sink).await;
+        for (i, range) in ranges.into_iter().enumerate() {
+            let statement = &text[range.clone()];
+            sink(Event::Statement(statement.into()));
+            let done = self.statement(statement, &mut *sink).await;
             summary.add(done.map_err(|e| {
-                if total == 1 {
-                    return e;
-                }
-                e.context(format!(
-                    "Statement {} of {total} failed; {}",
-                    i + 1,
-                    if i == 0 {
-                        "the rest did not run"
+                let mut explained = explain(&e, text, range);
+                if total > 1 {
+                    explained += &format!("\n\nStatement {} of {total} failed. ", i + 1);
+                    explained += if i == 0 {
+                        "The rest did not run."
                     } else {
-                        "earlier statements ran, later ones did not"
-                    }
-                ))
+                        "Earlier statements ran, later ones did not."
+                    };
+                }
+                e.context(Explained(explained))
             })?);
         }
         Ok(summary)
@@ -490,16 +506,94 @@ fn chains(words: &[&str]) -> bool {
     words.contains(&"CHAIN") && !words.contains(&"NO")
 }
 
+/// A complete explanation of an error for the user.
+#[derive(Debug)]
+struct Explained(String);
+impl std::fmt::Display for Explained {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
 /// The readable text of an error, without the repetition in the driver's own error chain.
 pub fn error_text(error: &anyhow::Error) -> String {
+    if let Some(explained) = error.downcast_ref::<Explained>() {
+        return explained.0.clone();
+    }
     let mut parts = vec![];
     for cause in error.chain() {
+        if let Some(sqlx::Error::Database(e)) = cause.downcast_ref::<sqlx::Error>() {
+            parts.push(e.to_string());
+            break;
+        }
         parts.push(cause.to_string());
         if cause.is::<sqlx::Error>() || cause.is::<redis::RedisError>() {
             break;
         }
     }
     parts.join(": ")
+}
+/// Adds what the server knows about an error in `text[statement]`: where it is and how to fix it.
+fn explain(error: &anyhow::Error, text: &str, statement: Range<usize>) -> String {
+    let mut out = error_text(error);
+    let server = match error.downcast_ref::<sqlx::Error>() {
+        Some(sqlx::Error::Database(e)) => e.try_downcast_ref::<PgDatabaseError>(),
+        _ => None,
+    };
+    let mut located = false;
+    if let Some(e) = server {
+        out = format!("{} ({})", e.message(), e.code());
+        match e.position() {
+            Some(PgErrorPosition::Original(position)) => {
+                let before = text[statement.clone()].chars().take(position.max(1) - 1);
+                let offset = before.map(char::len_utf8).sum::<usize>();
+                out += &format!("\n\n{}", excerpt(text, statement.start + offset));
+                located = true;
+            }
+            Some(PgErrorPosition::Internal { position, query }) => {
+                let before = query.chars().take(position.max(1) - 1);
+                let offset = before.map(char::len_utf8).sum::<usize>();
+                out += &format!("\n\nInside a function:\n{}", excerpt(query, offset));
+            }
+            None => {}
+        }
+        for (label, value) in [
+            ("Detail", e.detail()),
+            ("Hint", e.hint()),
+            ("Where", e.r#where()),
+        ] {
+            if let Some(value) = value {
+                out += &format!("\n\n{label}: {value}");
+            }
+        }
+    }
+    let line = text[..statement.start].matches('\n').count() + 1;
+    if !located && line > 1 {
+        out += &format!("\n\nThe statement starts on line {line}.");
+    }
+    out
+}
+/// Shows the line around `offset` with a marker below it.
+fn excerpt(text: &str, offset: usize) -> String {
+    let offset = offset.min(text.len());
+    let start = text[..offset].rfind('\n').map_or(0, |i| i + 1);
+    let line = text[start..].lines().next().unwrap_or_default();
+    let column = text[start..offset].chars().count();
+    // Keep the marker in view on long lines.
+    let skip = column.saturating_sub(30);
+    let shown: String = line
+        .chars()
+        .skip(skip)
+        .take(60)
+        .map(|c| if c == '\t' { ' ' } else { c })
+        .collect();
+    let before: String = shown.chars().take(column - skip).collect();
+    format!(
+        "Line {}, column {}:\n  {shown}\n  {}^",
+        text[..offset].matches('\n').count() + 1,
+        column + 1,
+        " ".repeat(before.width())
+    )
 }
 
 pub fn wrong_password(error: &anyhow::Error) -> bool {
@@ -540,7 +634,6 @@ fn connection_lost(error: &anyhow::Error) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db::Event;
     use std::time::Instant;
     use tokio::{
         io::copy_bidirectional,
@@ -548,8 +641,13 @@ mod tests {
         sync::watch,
     };
 
+    /// The statement ranges are the same for the simple scripts used here.
     fn script(sql: &str) -> Work {
-        Work::Script(sql.into())
+        let ranges = sql::statements(sql, Dialect::Postgres);
+        Work::Script {
+            text: sql.into(),
+            ranges,
+        }
     }
     /// Runs `sql` to the end and returns the report with the collected rows.
     async fn run(session: &mut Session, sql: &str) -> (Report, QueryResult) {
@@ -588,9 +686,9 @@ mod tests {
         use Transaction::{Failed, None, Open};
         let step = |mysql: bool, before, sql: &str, ok| {
             let dialect = if mysql {
-                sql::Dialect::Mysql
+                Dialect::Mysql
             } else {
-                sql::Dialect::Postgres
+                Dialect::Postgres
             };
             let words = sql::words(sql, dialect, 5);
             let words: Vec<&str> = words.iter().map(String::as_str).collect();
@@ -640,8 +738,9 @@ mod tests {
             .perform(script(sql), signal, &mut |event| events.push(event))
             .await;
         assert!(report.outcome.is_ok());
-        assert!(matches!(&events[0], Event::Columns(c) if c[0].name == "i"));
-        assert!(matches!(&events[1], Event::Rows(rows) if rows.len() == 1));
+        assert!(matches!(&events[0], Event::Statement(_)));
+        assert!(matches!(&events[1], Event::Columns(c) if c[0].name == "i"));
+        assert!(matches!(&events[2], Event::Rows(rows) if rows.len() == 1));
         let rows: usize = events
             .iter()
             .map(|e| if let Event::Rows(r) = e { r.len() } else { 0 })
@@ -682,9 +781,7 @@ mod tests {
         assert_eq!(report.state.transaction, Transaction::Open);
         let message = failure(&report);
         assert!(
-            message.starts_with(
-                "Statement 2 of 3 failed; earlier statements ran, later ones did not: "
-            ),
+            message.contains("Statement 2 of 3 failed. Earlier"),
             "{message}"
         );
         assert_eq!(message.matches("nope").count(), 1, "{message}");
@@ -783,6 +880,15 @@ mod tests {
         )
         .await;
         let mut session = Session::connect(&url, false).await.unwrap();
+        let sql = "SELECT 1;\n\nSELECT 'é',\n  nme FROM (SELECT 1 AS name) t";
+        let (report, _) = run(&mut session, sql).await;
+        let message = failure(&report);
+        assert!(
+            message.contains("\"nme\" does not exist (42703)"),
+            "{message}"
+        );
+        assert!(message.contains("Line 4, column 3:\n    nme FROM (SELECT 1 AS name) t\n    ^"));
+        assert!(message.contains("Hint: Perhaps you meant"), "{message}");
         let (report, _) = run(
             &mut session,
             "BEGIN; SET TRANSACTION ISOLATION LEVEL SERIALIZABLE; SELECT 1",
@@ -809,10 +915,17 @@ mod tests {
         )
         .await;
     }
+    /// Uses its own logical database, because other tests count the keys in theirs.
+    fn redis_url() -> String {
+        let url = std::env::var("DBRUST_TEST_REDIS_URL").expect("Set DBRUST_TEST_REDIS_URL");
+        let mut url = url::Url::parse(&url).unwrap();
+        url.set_path("/9");
+        url.into()
+    }
     #[tokio::test]
     #[ignore = "requires a running Redis server"]
     async fn redis_abandons_slow_commands_and_reconnects() {
-        let url = std::env::var("DBRUST_TEST_REDIS_URL").expect("Set DBRUST_TEST_REDIS_URL");
+        let url = redis_url();
         let mut session = Session::connect(&url, false).await.unwrap();
         let start = Instant::now();
         let report = run_cancelled(&mut session, "BLPOP dbrust:never 10", &[100]).await;
@@ -898,7 +1011,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires a running Redis server"]
     async fn redis_production_connections_guard_writes() {
-        let url = std::env::var("DBRUST_TEST_REDIS_URL").expect("Set DBRUST_TEST_REDIS_URL");
+        let url = redis_url();
         guards_writes(&url, "DEL dbrust:guard", "SET dbrust:guard 1").await;
         let mut session = Session::connect(&url, true).await.unwrap();
         for allowed in [

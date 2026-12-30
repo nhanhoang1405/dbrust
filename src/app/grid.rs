@@ -1,7 +1,7 @@
 //! The result grid: rows, the selected cell, scrolling, and query errors.
 
 use super::ui::{ACCENT, ERROR, MUTED, muted, selected};
-use crate::db::{Cell, QueryResult};
+use crate::db::{Cell, Event, QueryResult};
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::{prelude::*, widgets::*};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
@@ -10,7 +10,13 @@ pub const CELL_WIDTH: usize = 25;
 
 #[derive(Default)]
 pub struct Grid {
+    /// The tab label.
+    pub name: String,
     pub result: QueryResult,
+    /// Shows only loaded rows that contain this text.
+    filter: String,
+    /// Indexes of the matching rows while a filter is set.
+    matches: Vec<usize>,
     /// Why the last query failed. Shown in place of its results.
     pub error: Option<String>,
     pub row: usize,
@@ -24,17 +30,81 @@ pub struct Grid {
     pub hbar: Rect,
 }
 impl Grid {
+    pub fn new(name: &str, wide_last_column: bool) -> Self {
+        Self {
+            name: name.into(),
+            wide_last_column,
+            ..Default::default()
+        }
+    }
     pub fn show(&mut self, result: QueryResult) {
         self.result = result;
         self.error = None;
+        self.filter.clear();
         self.home();
     }
     pub fn fail(&mut self, error: String) {
         self.show(QueryResult::default());
         self.error = Some(error);
     }
-    pub fn clear(&mut self) {
-        self.show(QueryResult::default());
+    /// Adds rows that arrived for the shown result.
+    pub fn apply(&mut self, event: Event) {
+        self.result.apply(event);
+        self.find_matches();
+    }
+    pub fn filter(&self) -> &str {
+        &self.filter
+    }
+    pub fn set_filter(&mut self, text: &str) {
+        if text != self.filter {
+            self.filter = text.into();
+            self.find_matches();
+            self.row = 0;
+            self.y = 0;
+        }
+    }
+    fn find_matches(&mut self) {
+        self.matches.clear();
+        if self.filter.is_empty() {
+            return;
+        }
+        let text = self.filter.to_lowercase();
+        let rows = self.result.rows.iter().enumerate();
+        self.matches = rows
+            .filter(|(_, row)| {
+                row.iter()
+                    .any(|cell| cell.as_str().to_lowercase().contains(&text))
+            })
+            .map(|(i, _)| i)
+            .collect();
+    }
+    /// Says that the filter only covers the rows that were loaded.
+    pub fn filter_note(&self) -> Option<String> {
+        (!self.filter.is_empty()).then(|| {
+            format!(
+                "“{}” in {} of {} loaded rows",
+                self.filter,
+                self.matches.len(),
+                self.result.rows.len()
+            )
+        })
+    }
+    /// The number of rows shown.
+    pub fn len(&self) -> usize {
+        if self.filter.is_empty() {
+            self.result.rows.len()
+        } else {
+            self.matches.len()
+        }
+    }
+    /// The shown row at `i`.
+    pub fn row(&self, i: usize) -> Option<&Vec<Cell>> {
+        let i = if self.filter.is_empty() {
+            i
+        } else {
+            *self.matches.get(i)?
+        };
+        self.result.rows.get(i)
     }
     fn home(&mut self) {
         self.row = 0;
@@ -43,7 +113,7 @@ impl Grid {
         self.y = 0;
     }
     pub fn selected(&self) -> Option<&Cell> {
-        self.result.rows.get(self.row)?.get(self.col)
+        self.row(self.row)?.get(self.col)
     }
     pub fn selected_text(&self) -> Option<String> {
         self.error
@@ -51,9 +121,7 @@ impl Grid {
             .or_else(|| self.selected().map(Cell::to_string))
     }
     fn max_y(&self) -> usize {
-        self.result
-            .rows
-            .len()
+        self.len()
             .saturating_sub(self.area.height.saturating_sub(1) as usize)
     }
     fn max_x(&self) -> usize {
@@ -106,7 +174,7 @@ impl Grid {
         self.x = self.x.saturating_add_signed(dx as isize).min(self.max_x());
     }
     pub fn key(&mut self, key: KeyEvent) {
-        let last_row = self.result.rows.len().saturating_sub(1);
+        let last_row = self.len().saturating_sub(1);
         match key.code {
             KeyCode::Up => self.row = self.row.saturating_sub(1),
             KeyCode::Down => self.row = (self.row + 1).min(last_row),
@@ -137,8 +205,8 @@ impl Grid {
     }
     pub fn click(&mut self, point: Position) {
         if self.area.contains(point) && point.y > self.area.y {
-            self.row = (self.y + (point.y - self.area.y - 1) as usize)
-                .min(self.result.rows.len().saturating_sub(1));
+            self.row =
+                (self.y + (point.y - self.area.y - 1) as usize).min(self.len().saturating_sub(1));
             self.col = ((self.x + (point.x - self.area.x) as usize) / CELL_WIDTH)
                 .min(self.result.columns.len().saturating_sub(1));
         }
@@ -182,13 +250,17 @@ impl Grid {
         self.x = self.x.min(self.max_x());
         if let Some(error) = &self.error {
             frame.render_widget(
-                Paragraph::new(vec![
-                    Line::from("Query failed").style(Style::default().fg(ERROR).bold()),
-                    Line::default(),
-                    Line::from(error.as_str()),
-                    Line::default(),
-                    Line::from("Enter opens the full message. Ctrl+C copies it.").style(muted()),
-                ])
+                Paragraph::new(
+                    vec![Line::from("Query failed").style(Style::default().fg(ERROR).bold())]
+                        .into_iter()
+                        .chain(error.lines().map(Line::from))
+                        .chain([
+                            Line::default(),
+                            Line::from("Enter opens the full message. Ctrl+C copies it.")
+                                .style(muted()),
+                        ])
+                        .collect::<Vec<_>>(),
+                )
                 .wrap(Wrap { trim: false }),
                 self.area,
             );
@@ -235,13 +307,9 @@ impl Grid {
                 Style::default().fg(color).bold(),
             )
         });
-        let rows = self
-            .result
-            .rows
-            .iter()
-            .enumerate()
-            .skip(self.y)
-            .take(self.area.height.saturating_sub(1) as usize)
+        let height = self.area.height.saturating_sub(1) as usize;
+        let rows = (self.y..self.len().min(self.y + height))
+            .filter_map(|i| Some((i, self.row(i)?)))
             .map(|(row, cells)| {
                 let cells = cells.iter().enumerate();
                 Line::from_iter(cells.map(|(col, cell)| {

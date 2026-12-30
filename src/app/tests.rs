@@ -18,16 +18,16 @@ fn keyboard_focus_and_scrolling_are_distinct() {
     let mut a = app();
     a.connecting = false;
     a.focus = Focus::Results;
-    a.grid.area = Rect::new(0, 0, 30, 6);
-    a.grid.result.columns = vec!["a".into(), "b".into(), "c".into()];
-    a.grid.result.rows = vec![vec!["v".into(); 3]; 100];
+    a.results.area = Rect::new(0, 0, 30, 6);
+    a.results.result.columns = vec!["a".into(), "b".into(), "c".into()];
+    a.results.result.rows = vec![vec!["v".into(); 3]; 100];
     a.key(KeyEvent::new(KeyCode::Down, M::SHIFT));
-    assert_eq!(a.grid.y, 1);
-    assert_eq!(a.grid.row, 0);
+    assert_eq!(a.results.y, 1);
+    assert_eq!(a.results.row, 0);
     a.key(KeyEvent::new(KeyCode::Down, M::CONTROL));
-    assert_eq!(a.grid.y, 11);
+    assert_eq!(a.results.y, 11);
     a.key(KeyEvent::new(KeyCode::Right, M::ALT));
-    assert_eq!(a.grid.x, 10);
+    assert_eq!(a.results.x, 10);
     a.key(KeyEvent::new(KeyCode::Tab, M::NONE));
     assert_eq!(a.focus, Focus::Browser);
     a.key(KeyEvent::new(KeyCode::BackTab, M::SHIFT));
@@ -38,30 +38,30 @@ fn mouse_scrolls_under_pointer_and_selects_cells() {
     let mut a = app();
     a.connecting = false;
     a.panes[2] = Rect::new(10, 10, 30, 10);
-    a.grid.area = Rect::new(11, 11, 27, 7);
-    a.grid.result.columns = vec!["a".into(), "b".into()];
-    a.grid.result.rows = vec![vec!["v".into(); 2]; 100];
+    a.results.area = Rect::new(11, 11, 27, 7);
+    a.results.result.columns = vec!["a".into(), "b".into()];
+    a.results.result.rows = vec![vec!["v".into(); 2]; 100];
     a.mouse(MouseEvent {
         kind: MouseEventKind::ScrollDown,
         column: 15,
         row: 15,
         modifiers: M::NONE,
     });
-    assert_eq!(a.grid.y, 3);
+    assert_eq!(a.results.y, 3);
     a.mouse(MouseEvent {
         kind: MouseEventKind::ScrollDown,
         column: 15,
         row: 15,
         modifiers: M::SHIFT,
     });
-    assert_eq!(a.grid.x, 3);
+    assert_eq!(a.results.x, 3);
     a.mouse(MouseEvent {
         kind: MouseEventKind::Down(MouseButton::Left),
         column: 15,
         row: 13,
         modifiers: M::NONE,
     });
-    assert_eq!(a.grid.row, 4);
+    assert_eq!(a.results.row, 4);
     assert_eq!(a.focus, Focus::Results);
 }
 #[test]
@@ -125,7 +125,7 @@ fn null_is_distinguishable_from_the_text_null() {
     let mut a = app();
     a.connecting = false;
     a.focus = Focus::Results;
-    a.grid.result = QueryResult {
+    a.results.result = QueryResult {
         columns: vec![ColumnInfo {
             name: "note".into(),
             type_name: "TEXT".into(),
@@ -133,7 +133,7 @@ fn null_is_distinguishable_from_the_text_null() {
         rows: vec![vec![Cell::Null], vec!["NULL".into()], vec!["x".into()]],
         ..Default::default()
     };
-    a.grid.row = 2;
+    a.results.row = 2;
     let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(100, 40)).unwrap();
     let screen = |terminal: &Terminal<ratatui::backend::TestBackend>| {
         let buffer = terminal.backend().buffer();
@@ -148,15 +148,15 @@ fn null_is_distinguishable_from_the_text_null() {
     };
     terminal.draw(|f| a.draw(f)).unwrap();
     let buffer = terminal.backend().buffer();
-    let first = &buffer[(a.grid.area.x, a.grid.area.y + 1)];
-    let second = &buffer[(a.grid.area.x, a.grid.area.y + 2)];
+    let first = &buffer[(a.results.area.x, a.results.area.y + 1)];
+    let second = &buffer[(a.results.area.x, a.results.area.y + 2)];
     assert_eq!((first.symbol(), second.symbol()), ("N", "N"));
     assert!(first.modifier.contains(Modifier::ITALIC));
     assert!(!second.modifier.contains(Modifier::ITALIC));
-    a.grid.row = 0;
+    a.results.row = 0;
     terminal.draw(|f| a.draw(f)).unwrap();
     assert!(screen(&terminal).contains("Cell [1, 1] TEXT is NULL"));
-    a.grid.row = 1;
+    a.results.row = 1;
     terminal.draw(|f| a.draw(f)).unwrap();
     assert!(screen(&terminal).contains("Cell [2, 1] TEXT: NULL"));
 }
@@ -195,9 +195,9 @@ async fn startup_query_preview_and_history_reconnect() {
         "CREATE TABLE demo (id INTEGER); INSERT INTO demo VALUES (123); SELECT * FROM demo;",
         false,
     );
-    a.key(KeyEvent::new(KeyCode::F(5), M::NONE));
+    a.key(KeyEvent::new(KeyCode::F(5), M::SHIFT));
     wait_for_work(&mut a).await;
-    assert_eq!(a.grid.result.rows[0][0], "123");
+    assert_eq!(a.results.result.rows[0][0], "123");
     a.refresh(false);
     wait_for_work(&mut a).await;
     assert_eq!(a.tables.tables[0].name, "demo");
@@ -206,7 +206,7 @@ async fn startup_query_preview_and_history_reconnect() {
     wait_for_work(&mut a).await;
     assert!(a.editor.lines()[0].contains("CREATE TABLE demo"));
     assert_eq!(a.focus, Focus::Results);
-    assert_eq!(a.grid.result.rows[0][0], "123");
+    assert_eq!(a.results.result.rows[0][0], "123");
     let mut b = App::new(History::load_from(path.clone()).unwrap());
     assert!(b.form.mode == Mode::History);
     b.key(KeyEvent::new(KeyCode::Enter, M::NONE));
@@ -247,7 +247,7 @@ async fn previews_leave_the_editor_alone() {
     a.key(KeyEvent::new(KeyCode::Enter, M::NONE));
     assert_eq!(a.focus, Focus::Results);
     wait_for_work(&mut a).await;
-    assert_eq!(a.grid.result.rows[0][0], "7");
+    assert_eq!(a.results.result.rows[0][0], "7");
     assert_eq!(a.editor.lines(), ["SELECT unsaved"]);
     a.focus = Focus::Browser;
     a.key(KeyEvent::new(KeyCode::Char('e'), M::NONE));
@@ -276,22 +276,22 @@ async fn finishing_a_query_keeps_focus_in_the_editor() {
 async fn a_failed_query_replaces_old_results_with_its_error() {
     let mut a = sqlite_app("CREATE TABLE t(id INTEGER)").await;
     a.editor = input("SELECT 'old' AS stale", false);
-    a.run_query();
+    a.run(true);
     wait_for_work(&mut a).await;
     a.editor = input("SELECT * FROM nope", false);
-    a.run_query();
+    a.run(true);
     wait_for_work(&mut a).await;
-    assert!(a.grid.result.rows.is_empty() && a.grid.result.columns.is_empty());
+    assert!(a.results.result.rows.is_empty() && a.results.result.columns.is_empty());
     let text = screen(&mut a, 100, 40);
     assert!(text.contains("no such table: nope") && !text.contains("stale"));
     a.focus = Focus::Results;
     a.key(KeyEvent::new(KeyCode::Char('c'), M::CONTROL));
     assert!(a.clipboard.paste().unwrap().contains("no such table"));
     a.editor = input("SELECT 5", false);
-    a.run_query();
+    a.run(true);
     wait_for_work(&mut a).await;
-    assert!(a.grid.error.is_none());
-    assert_eq!(a.grid.result.rows[0][0], "5");
+    assert!(a.results.error.is_none());
+    assert_eq!(a.results.result.rows[0][0], "5");
 }
 #[test]
 fn every_help_line_can_be_reached() {
@@ -336,7 +336,7 @@ async fn schema_tabs_mouse_clicks_and_editor_do_not_conflict() {
     a.key(KeyEvent::new(KeyCode::F(6), M::NONE));
     wait_for_work(&mut a).await;
     assert_eq!(a.tables.view, TableView::Columns);
-    assert_eq!(a.grid.result.rows.len(), 2);
+    assert_eq!(a.results.result.rows.len(), 2);
     assert_eq!(a.editor.lines(), editor);
     let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(100, 40)).unwrap();
     terminal.draw(|f| a.draw(f)).unwrap();
@@ -349,9 +349,13 @@ async fn schema_tabs_mouse_clicks_and_editor_do_not_conflict() {
     });
     wait_for_work(&mut a).await;
     assert_eq!(a.tables.view, TableView::Definition);
-    assert!(a.grid.result.rows[0][2].as_str().contains("CREATE TABLE"));
+    assert!(
+        a.results.result.rows[0][2]
+            .as_str()
+            .contains("CREATE TABLE")
+    );
     a.focus = Focus::Results;
-    a.grid.col = 2;
+    a.results.col = 2;
     a.key(KeyEvent::new(KeyCode::Enter, M::NONE));
     assert!(matches!(&a.popup, Some(Popup::Value(v)) if v.text.contains("CREATE TABLE")));
     a.key(KeyEvent::new(KeyCode::Esc, M::NONE));
@@ -374,26 +378,26 @@ fn cancelled_redis_filter_does_not_apply_and_wheel_keeps_y() {
     a.key(KeyEvent::new(KeyCode::Esc, M::NONE));
     assert_eq!(redis(&mut a).filter.pattern, "users:*");
     a.panes[2] = Rect::new(10, 10, 30, 10);
-    a.grid.area = Rect::new(11, 11, 27, 7);
-    a.grid.result.columns = vec!["x".into(); 4];
-    a.grid.result.rows = vec![vec!["v".into(); 4]; 100];
-    a.grid.y = 5;
+    a.results.area = Rect::new(11, 11, 27, 7);
+    a.results.result.columns = vec!["x".into(); 4];
+    a.results.result.rows = vec![vec!["v".into(); 4]; 100];
+    a.results.y = 5;
     a.mouse(MouseEvent {
         kind: MouseEventKind::ScrollDown,
         column: 15,
         row: 15,
         modifiers: M::SHIFT,
     });
-    assert_eq!(a.grid.y, 5);
-    assert_eq!(a.grid.x, 3);
+    assert_eq!(a.results.y, 5);
+    assert_eq!(a.results.x, 3);
     a.mouse(MouseEvent {
         kind: MouseEventKind::ScrollUp,
         column: 15,
         row: 15,
         modifiers: M::SHIFT,
     });
-    assert_eq!(a.grid.x, 0);
-    assert_eq!(a.grid.y, 5);
+    assert_eq!(a.results.x, 0);
+    assert_eq!(a.results.y, 5);
 }
 #[tokio::test]
 #[ignore = "requires DBRUST_TEST_REDIS_URL"]
@@ -408,9 +412,9 @@ async fn redis_app_connect_filter_inspect_and_history() {
     assert!(a.redis.is_some(), "{}", a.status);
     assert_eq!(a.editor.lines()[0], "PING");
     a.editor = input("SET app:test:json '{\"x\":42}'", false);
-    a.run_query();
+    a.run(true);
     wait_for_work(&mut a).await;
-    assert_eq!(a.grid.result.rows[0][1], "OK");
+    assert_eq!(a.results.result.rows[0][1], "OK");
     redis(&mut a).filter.pattern = "app:test:*".into();
     a.refresh(false);
     wait_for_work(&mut a).await;
@@ -426,7 +430,7 @@ async fn redis_app_connect_filter_inspect_and_history() {
     wait_for_work(&mut a).await;
     assert!(screen(&mut a, 120, 40).contains("string · TTL"));
     assert!(
-        a.grid
+        a.results
             .result
             .rows
             .iter()
@@ -479,7 +483,7 @@ fn redis_advanced_filter_form_and_value_search() {
         filter.expiry,
         crate::redis_browser::ExpiryFilter::Persistent
     );
-    a.grid.result = QueryResult {
+    a.results.result = QueryResult {
         columns: vec!["field".into(), "value".into()],
         rows: vec![
             vec!["name".into(), "Alice".into()],
@@ -488,12 +492,12 @@ fn redis_advanced_filter_form_and_value_search() {
         ..Default::default()
     };
     find(&mut a, "alice");
-    assert_eq!(a.grid.result.rows.len(), 1);
-    assert_eq!(a.grid.result.rows[0][0], "name");
+    assert_eq!(a.results.len(), 1);
+    assert_eq!(a.results.selected().unwrap(), &Cell::from("name"));
     find(&mut a, "Berlin");
-    assert_eq!(a.grid.result.rows[0][0], "city");
+    assert_eq!(a.results.selected().unwrap(), &Cell::from("city"));
     find(&mut a, "");
-    assert_eq!(a.grid.result.rows.len(), 2);
+    assert_eq!(a.results.len(), 2);
 }
 #[test]
 fn redis_screen_tree_mouse_and_empty_states_render() {
@@ -544,7 +548,7 @@ fn ctrl_copy_paste_roundtrips_results_editor_and_filter_fields() {
     let mut a = app();
     a.connecting = false;
     a.focus = Focus::Results;
-    a.grid.result = QueryResult {
+    a.results.result = QueryResult {
         columns: vec!["value".into()],
         rows: vec![vec!["hello 🌍\nline2".into()]],
         ..Default::default()
@@ -594,7 +598,7 @@ async fn sql_clipboard_copies_real_results_and_executes_pasted_query() {
     a.connecting = false;
     a.session = Some(Arc::new(Mutex::new(memory().await)));
     a.editor = input("SELECT 'SELECT 42 AS answer;' AS query_text;", false);
-    a.run_query();
+    a.run(true);
     wait_for_work(&mut a).await;
     a.focus = Focus::Results;
     a.key(KeyEvent::new(KeyCode::Char('c'), M::CONTROL));
@@ -603,9 +607,9 @@ async fn sql_clipboard_copies_real_results_and_executes_pasted_query() {
     a.key(KeyEvent::new(KeyCode::Char('a'), M::CONTROL));
     a.key(KeyEvent::new(KeyCode::Char('v'), M::CONTROL));
     assert_eq!(a.editor.lines()[0], "SELECT 42 AS answer;");
-    a.run_query();
+    a.run(true);
     wait_for_work(&mut a).await;
-    assert_eq!(a.grid.result.rows[0][0], "42");
+    assert_eq!(a.results.result.rows[0][0], "42");
     a.focus = Focus::Browser;
     a.tables = TableBrowser::new(vec![TableName {
         schema: "public".into(),
@@ -656,7 +660,7 @@ async fn escape_cancels_a_query_and_keeps_the_rows_already_shown() {
     );
     press(&mut a, KeyCode::F(5));
     tokio::time::timeout(Duration::from_secs(5), async {
-        while a.grid.result.rows.is_empty() {
+        while a.results.result.rows.is_empty() {
             tokio::time::sleep(Duration::from_millis(5)).await;
             a.poll();
         }
@@ -675,11 +679,11 @@ async fn escape_cancels_a_query_and_keeps_the_rows_already_shown() {
         "{}",
         a.status
     );
-    assert!(!a.grid.result.rows.is_empty());
-    assert!(a.grid.result.truncated);
+    assert!(!a.results.result.rows.is_empty());
+    assert!(a.results.result.truncated);
     press(&mut a, KeyCode::F(5));
     wait_for_work(&mut a).await;
-    assert_eq!(a.grid.result.rows[0][0], "5");
+    assert_eq!(a.results.result.rows[0][0], "5");
 }
 #[tokio::test]
 async fn an_open_transaction_is_always_visible() {
@@ -760,18 +764,18 @@ async fn production_connections_stay_read_only_until_writes_are_allowed() {
     assert!(screen(&mut a, 55, 26).contains("change data on live"));
     press(&mut a, KeyCode::Esc);
     run_sql(&mut a, "INSERT INTO t VALUES (1)").await;
-    assert!(a.grid.error.is_some());
+    assert!(a.results.error.is_some());
 
     a.key(alt('w'));
     press(&mut a, KeyCode::Enter);
     wait_for_work(&mut a).await;
     assert!(screen(&mut a, 120, 40).contains("WRITES ALLOWED"));
     run_sql(&mut a, "INSERT INTO t VALUES (1)").await;
-    assert_eq!(a.grid.error, None);
+    assert_eq!(a.results.error, None);
     a.key(alt('w'));
     wait_for_work(&mut a).await;
     run_sql(&mut a, "INSERT INTO t VALUES (1)").await;
-    assert!(a.grid.error.is_some());
+    assert!(a.results.error.is_some());
 
     // Opening the same server by its plain URL or by its name keeps the protection.
     for target in [url.as_str(), "live"] {
@@ -881,4 +885,188 @@ async fn postgres_password_is_saved_only_when_asked_and_after_it_works() {
     assert_eq!(a.form.mode, Mode::Password);
     assert!(a.status.contains("not accepted"), "{}", a.status);
     std::fs::remove_dir_all(dir).unwrap();
+}
+fn ctrl(c: char) -> KeyEvent {
+    KeyEvent::new(KeyCode::Char(c), M::CONTROL)
+}
+fn jump(a: &mut App, row: u16, column: u16) {
+    a.editor.cancel_selection();
+    a.editor.move_cursor(CursorMove::Jump(row, column));
+}
+#[tokio::test]
+async fn runs_the_statement_at_the_cursor_the_selection_or_everything() {
+    let mut a = sqlite_app("CREATE TABLE t(a)").await;
+    a.editor = TextArea::from([
+        "INSERT INTO t VALUES ('é');",
+        "SELECT 'one'; SELECT 'two';",
+        "",
+        "-- the last one",
+        "SELECT count(*) FROM t",
+    ]);
+    // Only the statement at the cursor runs, so nothing is inserted.
+    jump(&mut a, 3, 5);
+    press(&mut a, KeyCode::F(5));
+    wait_for_work(&mut a).await;
+    assert_eq!(a.results.result.rows[0][0], "0");
+    assert!(a.status.starts_with("Line 5 · 1 rows"), "{}", a.status);
+    jump(&mut a, 1, 20);
+    a.key(KeyEvent::new(KeyCode::Enter, M::CONTROL));
+    wait_for_work(&mut a).await;
+    assert_eq!(a.results.result.rows[0][0], "two");
+
+    // A selection may cover several statements, or part of one.
+    jump(&mut a, 0, 27);
+    a.editor.start_selection();
+    a.editor.move_cursor(CursorMove::Jump(1, 12));
+    press(&mut a, KeyCode::F(5));
+    wait_for_work(&mut a).await;
+    assert_eq!(a.results.result.rows[0][0], "one");
+
+    a.key(KeyEvent::new(KeyCode::F(5), M::SHIFT));
+    wait_for_work(&mut a).await;
+    assert!(
+        a.status.starts_with("3 results · 1 affected"),
+        "{}",
+        a.status
+    );
+    assert_eq!(a.results.result.rows[0][0], "1");
+    assert!(screen(&mut a, 120, 40).contains(" 2 SELECT 'two' "));
+
+    // Tabs switch with the keyboard and the mouse.
+    a.focus = Focus::Results;
+    press(&mut a, KeyCode::Char('['));
+    assert_eq!(a.results.result.rows[0][0], "two");
+    press(&mut a, KeyCode::Char(']'));
+    press(&mut a, KeyCode::Char(']'));
+    assert_eq!(a.results.result.rows[0][0], "one");
+    let shown = screen(&mut a, 120, 40);
+    let (y, line) = shown
+        .lines()
+        .enumerate()
+        .find(|(_, line)| line.contains(" 3 SELECT count"))
+        .unwrap();
+    let before = &line[..line.find(" 3 SELECT count").unwrap()];
+    a.mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: before.chars().count() as u16 + 2,
+        row: y as u16,
+        modifiers: M::NONE,
+    });
+    assert_eq!(a.results.result.rows[0][0], "1");
+    assert!(screen(&mut a, 55, 26).contains(" 3 SELECT count"));
+}
+#[tokio::test]
+async fn a_failing_statement_keeps_earlier_results_in_their_tabs() {
+    let mut a = sqlite_app("CREATE TABLE t(a)").await;
+    a.editor = input("SELECT 1; SELECT nope; SELECT 3", false);
+    a.key(KeyEvent::new(KeyCode::F(5), M::SHIFT));
+    wait_for_work(&mut a).await;
+    let error = a.results.error.clone().unwrap();
+    assert!(error.contains("no such column: nope"), "{error}");
+    assert!(
+        error.contains("Statement 2 of 3 failed. Earlier"),
+        "{error}"
+    );
+    a.focus = Focus::Results;
+    press(&mut a, KeyCode::Enter);
+    assert!(matches!(&a.popup, Some(Popup::Value(v)) if v.text == error));
+    press(&mut a, KeyCode::Esc);
+    press(&mut a, KeyCode::Char('['));
+    assert_eq!(a.results.result.rows[0][0], "1");
+}
+#[tokio::test]
+async fn slash_searches_tables_and_filters_loaded_rows() {
+    let setup = "CREATE TABLE orders(id); CREATE TABLE users(id); CREATE TABLE old_users(id);
+                 INSERT INTO users VALUES ('ann'), ('bob'), ('Anna')";
+    let mut a = sqlite_app(setup).await;
+    a.focus = Focus::Browser;
+    press(&mut a, KeyCode::Char('/'));
+    a.paste("USERS");
+    let shown = screen(&mut a, 120, 40);
+    assert!(shown.contains("/USERS") && !shown.contains("orders"));
+    press(&mut a, KeyCode::Down);
+    assert_eq!(a.tables.selected().unwrap().name, "users");
+    press(&mut a, KeyCode::Enter);
+    wait_for_work(&mut a).await;
+    assert_eq!(a.active_object, "users");
+    assert_eq!(a.focus, Focus::Results);
+    // The search is over, but its table stays selected.
+    assert!(screen(&mut a, 120, 40).contains("orders"));
+    assert_eq!(a.tables.selected().unwrap().name, "users");
+
+    press(&mut a, KeyCode::Char('/'));
+    a.paste("ann");
+    press(&mut a, KeyCode::Enter);
+    assert!(screen(&mut a, 120, 40).contains("“ann” in 2 of 3 loaded rows"));
+    press(&mut a, KeyCode::Down);
+    assert_eq!(a.results.selected_text().unwrap(), "Anna");
+    press(&mut a, KeyCode::Down);
+    assert_eq!(a.results.row, 1);
+    press(&mut a, KeyCode::Esc);
+    assert_eq!(a.results.len(), 3);
+    assert_eq!(a.focus, Focus::Results);
+}
+#[test]
+fn finding_text_in_the_editor_moves_through_every_match() {
+    let mut a = app();
+    a.connecting = false;
+    a.editor = TextArea::from(["select a.b", "from a*b", "where A.B > 1"]);
+    jump(&mut a, 0, 0);
+    a.key(ctrl('f'));
+    a.paste("a.b");
+    assert_eq!(a.editor.cursor(), (0, 7));
+    press(&mut a, KeyCode::Enter);
+    // The dot is not a wildcard, and case does not matter.
+    assert_eq!(a.editor.cursor(), (2, 6));
+    press(&mut a, KeyCode::Up);
+    assert_eq!(a.editor.cursor(), (0, 7));
+    assert!(screen(&mut a, 55, 26).contains("Find: a.b"));
+    press(&mut a, KeyCode::Esc);
+    press(&mut a, KeyCode::Char('X'));
+    assert_eq!(a.editor.lines()[0], "select Xa.b");
+}
+#[tokio::test]
+async fn the_action_list_finds_and_runs_actions() {
+    let mut a = sqlite_app("CREATE TABLE t(a)").await;
+    a.editor = input("SELECT 1; SELECT 2", false);
+    a.key(ctrl('p'));
+    for (w, h) in [(120, 40), (55, 26)] {
+        assert!(screen(&mut a, w, h).contains("Run everything in the editor"));
+    }
+    assert!(!screen(&mut a, 120, 40).contains("Filter keys"));
+    for c in "every run".chars() {
+        press(&mut a, KeyCode::Char(c));
+    }
+    press(&mut a, KeyCode::Enter);
+    wait_for_work(&mut a).await;
+    assert!(a.popup.is_none());
+    assert_eq!(a.results.tab_count(), 2);
+    a.key(ctrl('p'));
+    a.paste("nothing matches this");
+    press(&mut a, KeyCode::Enter);
+    assert!(a.popup.is_some());
+    press(&mut a, KeyCode::Esc);
+    assert!(a.popup.is_none());
+}
+#[test]
+fn long_lists_move_by_page_and_keep_the_selection_visible() {
+    let mut a = app();
+    a.connecting = false;
+    a.focus = Focus::Browser;
+    let table = |i| TableName {
+        schema: String::new(),
+        name: format!("table_{i:03}"),
+    };
+    a.tables = TableBrowser::new((0..200).map(table).collect());
+    screen(&mut a, 120, 40);
+    for (key, selected) in [
+        (KeyCode::PageDown, "table_033"),
+        (KeyCode::End, "table_199"),
+        (KeyCode::PageUp, "table_166"),
+        (KeyCode::Home, "table_000"),
+    ] {
+        press(&mut a, key);
+        assert_eq!(a.tables.selected().unwrap().name, selected);
+        assert!(screen(&mut a, 120, 40).contains(selected));
+    }
 }

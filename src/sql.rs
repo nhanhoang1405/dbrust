@@ -99,6 +99,32 @@ pub fn statements(sql: &str, dialect: Dialect) -> Vec<Range<usize>> {
     out
 }
 
+/// The statement the cursor belongs to. After a statement's end it stays the current one, until
+/// the comments that introduce the next statement.
+pub fn statement_at(sql: &str, dialect: Dialect, cursor: usize) -> Option<Range<usize>> {
+    let all = statements(sql, dialect);
+    let next = all.iter().position(|s| s.start > cursor);
+    let current = next.unwrap_or(all.len()).checked_sub(1);
+    let (Some(current), Some(next)) = (current, next) else {
+        return all.get(current.or(next)?).cloned();
+    };
+    let end = all[current].end;
+    // A comment on the same line still describes the statement before it.
+    let end_of_line = sql[end..].find('\n').map_or(sql.len(), |i| end + i);
+    let gap = end_of_line.min(all[next].start)..all[next].start;
+    let introduced = tokens(&sql[gap.clone()], dialect)
+        .iter()
+        .find(|t| t.kind == Kind::Comment)
+        .is_some_and(|t| cursor >= gap.start + t.range.start);
+    all.get(if introduced { next } else { current }).cloned()
+}
+
+/// Whether an unquoted word, given in upper case, occurs anywhere in the statement.
+pub fn contains_word(sql: &str, dialect: Dialect, word: &str) -> bool {
+    tokens(sql, dialect)
+        .iter()
+        .any(|t| t.kind == Kind::Word && sql[t.range.clone()].eq_ignore_ascii_case(word))
+}
 /// The first `count` words of a statement in upper case, skipping comments.
 pub fn words(sql: &str, dialect: Dialect, count: usize) -> Vec<String> {
     tokens(sql, dialect)
@@ -275,6 +301,24 @@ mod tests {
                 statements(text, dialect);
             }
         }
+    }
+    #[test]
+    fn the_cursor_selects_one_statement() {
+        let sql = "SELECT 1; SELECT 2;\n\n-- about three\nSELECT\n  3;\n\n";
+        let at = |needle: &str| {
+            let cursor = sql.find(needle).unwrap();
+            &sql[statement_at(sql, Postgres, cursor).unwrap()]
+        };
+        assert_eq!(at("SELECT 1"), "SELECT 1");
+        assert_eq!(at("; SELECT 2"), "SELECT 1");
+        assert_eq!(at("SELECT 2"), "SELECT 2");
+        assert_eq!(at("\n\n--"), "SELECT 2");
+        assert_eq!(at("about"), "SELECT\n  3");
+        assert_eq!(at("  3"), "SELECT\n  3");
+        let last = statement_at(sql, Postgres, sql.len()).unwrap();
+        assert_eq!(&sql[last], "SELECT\n  3");
+        assert_eq!(statement_at("  -- x\n SELECT 1", Postgres, 0), Some(8..16));
+        assert_eq!(statement_at("-- nothing", Postgres, 3), None);
     }
     #[test]
     fn words_skip_comments() {

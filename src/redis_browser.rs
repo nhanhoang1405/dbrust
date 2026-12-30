@@ -146,11 +146,12 @@ pub fn entries(
     prefix: &str,
     sort: KeySort,
     descending: bool,
+    search: &str,
 ) -> Vec<BrowserEntry> {
     let mut keys = snapshot
         .keys
         .iter()
-        .filter(|k| k.name.starts_with(prefix))
+        .filter(|k| k.name.starts_with(prefix) && k.name.to_lowercase().contains(search))
         .cloned()
         .collect::<Vec<_>>();
     keys.sort_by(|a, b| {
@@ -226,11 +227,14 @@ mod tests {
             ],
             ..Default::default()
         };
-        let rows = entries(&s, true, "", KeySort::Name, false);
+        let rows = entries(&s, true, "", KeySort::Name, false, "");
         assert!(matches!(&rows[0],BrowserEntry::Folder(f,2) if f=="user:"));
-        assert_eq!(entries(&s, true, "user:", KeySort::Name, false).len(), 2);
+        assert_eq!(
+            entries(&s, true, "user:", KeySort::Name, false, "").len(),
+            2
+        );
         assert!(
-            matches!(&entries(&s,false,"",KeySort::Ttl,false)[0],BrowserEntry::Key(k) if k.name=="plain")
+            matches!(&entries(&s,false,"",KeySort::Ttl,false,"")[0],BrowserEntry::Key(k) if k.name=="plain")
         );
     }
 }

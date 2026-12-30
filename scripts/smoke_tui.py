@@ -66,7 +66,7 @@ with tempfile.TemporaryDirectory(prefix="dbrust-smoke-") as config:
         wait_for("SQL editor")
         wait_for("F5 Run")
         os.write(master, b"\x01\x0b\x1b[200~CREATE TABLE demo (id INTEGER, name TEXT);\nINSERT INTO demo VALUES (42, 'hello'), (43, 'world');\nSELECT * FROM demo;\x1b[201~")
-        os.write(master, b"\x1b[15~")  # F5
+        os.write(master, b"\x1b[15;2~")  # Shift+F5 runs every statement
         wait_for("2 rows")
         os.write(master, b"\x01\x1b[200~SELECT 'SELECT 99 AS copied_answer;' AS query_text;\x1b[201~\x1b[15~")
         wait_for("Cell [1, 1]: SELECT 99 AS copied_answer;")

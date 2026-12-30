@@ -74,7 +74,12 @@ The workspace has a table browser, multiline SQL editor, results grid with schem
 | Enter on a table | View up to 1,000 rows and move to Results. The editor is not changed |
 | E on a table | Add the table's preview query to the end of the editor |
 | Enter in the editor | Insert a newline |
-| F5 / Ctrl+Enter | Execute from any workspace panel; Run also accepts mouse clicks |
+| Ctrl+P | Search and run every action, with its shortcut |
+| F5 / Ctrl+Enter | Run the selection, or the statement at the cursor, from any panel |
+| Shift+F5 | Run every statement in the editor |
+| / | Search the table or key list; in results, filter the loaded rows |
+| Ctrl+F | Find text in the editor; Enter and Up move between matches |
+| [ and ] in results | Previous / next result |
 | Enter in results | Open the full cell value, with wrapping and scrolling |
 | Shift+arrows | Scroll the focused panel by 1 row or display column |
 | Ctrl+arrows / Alt+arrows | Scroll by 10 rows or display columns |
@@ -93,7 +98,7 @@ The workspace has a table browser, multiline SQL editor, results grid with schem
 | F1 | Toggle help |
 | Ctrl+Q | Quit |
 
-Use Alt+arrows if your terminal intercepts Ctrl+arrows. F5 is available when the terminal sends Ctrl+Enter as plain Enter. The editor supports bracketed paste, Unicode, and undo/redo (Ctrl+Z / Ctrl+Y).
+Use Alt+arrows if your terminal intercepts Ctrl+arrows. Ctrl+Enter needs a terminal that supports the kitty keyboard protocol; F5 always works. The editor supports bracketed paste, Unicode, and undo/redo (Ctrl+Z / Ctrl+Y).
 
 ### Mouse
 
@@ -107,13 +112,15 @@ The terminal must forward mouse events to the application. Some terminal emulato
 
 ### Query behavior
 
-PostgreSQL, MySQL, and SQLite use native SQLx connections. A persistent connection preserves session state and explicit transactions. Queries run asynchronously while the UI remains responsive, with one database operation at a time. SQL is submitted as written, including writes; no confirmation is added. A script runs one statement at a time and stops at the first error, so earlier statements stay applied. Wrap a script in `BEGIN` and `COMMIT` when you need atomic changes. While a transaction is open, or has failed and needs a `ROLLBACK`, a badge on the editor says so. For MySQL this follows the statements you run, so transactions started by `autocommit=0` are not shown.
+PostgreSQL, MySQL, and SQLite use native SQLx connections. A persistent connection preserves session state and explicit transactions. Queries run asynchronously while the UI remains responsive, with one database operation at a time. SQL is submitted as written, including writes; no confirmation is added. A script runs one statement at a time and stops at the first error, so earlier statements stay applied. PostgreSQL would otherwise run several statements sent together as one transaction, so wrap a script in `BEGIN` and `COMMIT` when you need atomic changes. While a transaction is open, or has failed and needs a `ROLLBACK`, a badge on the editor says so. For MySQL this follows the statements you run, so transactions started by `autocommit=0` are not shown.
 
 The first rows appear while the rest of a result loads. Esc cancels the running statement: PostgreSQL and MySQL receive the request over a second connection, so a connection pooler that shares server connections between clients is not suitable. Rows that already arrived stay visible. If the server does not answer, a second Esc drops the connection and opens a new one. Redis commands cannot be interrupted, so Esc only stops waiting for them. Cancelling does not undo changes that were already committed.
 
 When the server closes the connection, dbrust reconnects and tells you what was lost, such as an open transaction, temporary tables, and session settings. It never runs a statement again by itself. The password stays in memory while you are connected so that it can do this.
 
-The grid retains up to 10,000 rows from the last query in the script, or shows its column headers when it has no rows. When the script ends with a statement that returns nothing, such as `INSERT` or `COMMIT`, the latest query result stays visible. A failed query replaces the grid with its error; Enter opens the full message. After the display cap it keeps reading, and counting, rows so that the statement completes; press Esc to stop. Use SQL `LIMIT` to reduce server work and transfer volume. Multiple result sets are not individually selectable.
+F5 runs one statement: the one that contains the cursor, or the one before it when the cursor is between statements. Comments directly above a statement belong to it. For Redis, F5 runs the command on the current line.
+
+Each query in a script opens its own result tab, up to the last 20, with at most 10,000 rows each. An error opens in its own tab and shows the server's message, the line and column when the server reports them, and its hint; Enter opens it in full and Ctrl+C copies it. After the display cap it keeps reading, and counting, rows so that the statement completes; press Esc to stop. Use SQL `LIMIT` to reduce server work and transfer volume.
 
 Columns have a fixed display width with horizontal scrolling. The selected cell appears on the result panel's bottom border. Enter opens a scrollable full-value viewer. Autocomplete, syntax highlighting, export, and saved query history are not implemented yet.
 
@@ -200,7 +207,8 @@ Planned work is listed in [docs/roadmap.md](docs/roadmap.md).
 
 - `src/main.rs`: terminal lifecycle and event loop.
 - `src/app/mod.rs`: application shell: input routing, background work, and layout.
-- `src/app/form.rs`, `tables.rs`, `redis_panel.rs`, `grid.rs`, `popups.rs`: connection form, table list, Redis screens, result grid, and popups.
+- `src/app/form.rs`, `tables.rs`, `redis_panel.rs`, `grid.rs`, `results.rs`, `popups.rs`: connection form, table list, Redis screens, result grid, result tabs, and popups.
+- `src/app/actions.rs`, `picker.rs`: the action list and its searchable popup.
 - `src/app/ui.rs`: colors and shared widgets. `src/app/tests.rs`: screen tests.
 - `src/connection.rs`: URL construction, credential removal, and history persistence.
 - `src/db.rs`: native database connections, schema listing, query streaming, value rendering, and integration tests.

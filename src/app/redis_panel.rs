@@ -1,9 +1,6 @@
 //! Redis screens: the filter toolbar, key browser, filter form, and value inspector.
 
-use super::{
-    grid::Grid,
-    ui::{ACCENT, ScrollList, button, centered, field, input, muted, panel},
-};
+use super::ui::{ACCENT, ScrollList, button, centered, field, input, muted, panel};
 use crate::{
     db::QueryResult,
     redis_browser::{self, BrowserEntry, BrowserSnapshot, KeyFilter, KeySort},
@@ -56,8 +53,8 @@ pub struct RedisPanel {
     key_info: String,
     /// The inspected string value, which the grid shows line by line.
     document: Option<String>,
-    pub value_query: String,
-    unfiltered: Option<QueryResult>,
+    /// Lists only loaded keys that contain this text.
+    search: String,
 }
 impl RedisPanel {
     pub fn new(snapshot: BrowserSnapshot) -> Self {
@@ -82,15 +79,27 @@ impl RedisPanel {
             &self.namespace,
             self.sort,
             self.descending,
+            &self.search,
         );
+    }
+    /// Lists only the loaded keys whose name contains `text`.
+    pub fn set_search(&mut self, text: &str) {
+        let text = text.to_lowercase();
+        if text != self.search {
+            self.search = text;
+            self.refresh_keeping_selection();
+        }
     }
     /// Replaces the scanned keys and keeps the selected key selected.
     pub fn set_snapshot(&mut self, snapshot: BrowserSnapshot) {
+        self.snapshot = snapshot;
+        self.refresh_keeping_selection();
+    }
+    fn refresh_keeping_selection(&mut self) {
         let selected = match self.entries.get(self.list.selected) {
             Some(BrowserEntry::Key(key)) => Some(key.label.clone()),
             _ => None,
         };
-        self.snapshot = snapshot;
         self.rebuild();
         self.list.selected = selected
             .and_then(|label| {
@@ -141,8 +150,6 @@ impl RedisPanel {
     pub fn clear_value(&mut self) {
         self.key_info.clear();
         self.document = None;
-        self.value_query.clear();
-        self.unfiltered = None;
     }
     pub fn document(&self) -> Option<&String> {
         self.document.as_ref()
@@ -185,27 +192,6 @@ impl RedisPanel {
             };
         }
     }
-    /// Shows only loaded rows containing `query`. A blank query restores all of them.
-    pub fn find_value(&mut self, query: &str, grid: &mut Grid) {
-        let source = self
-            .unfiltered
-            .get_or_insert_with(|| std::mem::take(&mut grid.result));
-        self.value_query = query.into();
-        let query = query.to_lowercase();
-        let rows = source.rows.iter().filter(|row| {
-            query.is_empty()
-                || row
-                    .iter()
-                    .any(|v| v.as_str().to_lowercase().contains(&query))
-        });
-        grid.show(QueryResult {
-            columns: source.columns.clone(),
-            rows: rows.cloned().collect(),
-            truncated: source.truncated,
-            ..Default::default()
-        });
-    }
-
     /// Draws the filter toolbar and returns the area below it.
     pub fn draw_toolbar(&mut self, frame: &mut Frame, area: Rect) -> Rect {
         let [filters, actions, summary, rest] = Layout::vertical([
@@ -252,14 +238,9 @@ impl RedisPanel {
             );
         }
         let total = self.snapshot.total.map(|n| n.to_string());
-        let found = if self.value_query.is_empty() {
-            String::new()
-        } else {
-            format!(" · values: {} (loaded preview only)", self.value_query)
-        };
         frame.render_widget(
             Paragraph::new(format!(
-                " {} matched · {} returned by SCAN · DB {} · {} · sort {} {}{found}",
+                " {} matched · {} returned by SCAN · DB {} · {} · sort {} {}",
                 self.snapshot.keys.len(),
                 self.snapshot.scanned,
                 total.as_deref().unwrap_or("?"),
@@ -280,7 +261,7 @@ impl RedisPanel {
     }
     pub fn draw_browser(&mut self, frame: &mut Frame, area: Rect, focused: bool) {
         let title = if !self.tree {
-            " Type    TTL     Key ".into()
+            " Type    TTL     Key · / search ".into()
         } else if self.namespace.is_empty() {
             " Namespaces / · Backspace up ".into()
         } else {
@@ -297,7 +278,7 @@ impl RedisPanel {
                     _ => Color::Reset,
                 },
             };
-            (entry.label(), Style::default().fg(color))
+            Line::from(entry.label()).style(Style::default().fg(color))
         });
         self.list.draw(frame, area, panel(&title, focused), items);
         if self.entries.is_empty() {

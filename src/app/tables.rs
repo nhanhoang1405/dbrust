@@ -7,26 +7,55 @@ use ratatui::{prelude::*, widgets::*};
 #[derive(Default)]
 pub struct TableBrowser {
     pub tables: Vec<TableName>,
+    /// Indexes into `tables` that match the search.
+    visible: Vec<usize>,
+    search: String,
     pub list: ScrollList,
     pub view: TableView,
     pub tabs: Vec<Rect>,
 }
 impl TableBrowser {
     pub fn new(tables: Vec<TableName>) -> Self {
-        Self {
-            tables,
-            ..Default::default()
-        }
+        let mut browser = Self::default();
+        browser.set_tables(tables);
+        browser
     }
     pub fn set_tables(&mut self, tables: Vec<TableName>) {
+        let selected = self.selected().cloned();
         self.tables = tables;
-        self.list.clamp(self.tables.len());
+        self.show_matches(selected);
+    }
+    /// Lists only the tables whose name contains `text`.
+    pub fn set_search(&mut self, text: &str) {
+        let selected = self.selected().cloned();
+        self.search = text.to_lowercase();
+        self.show_matches(selected);
+    }
+    fn show_matches(&mut self, selected: Option<TableName>) {
+        let tables = self.tables.iter().enumerate();
+        self.visible = tables
+            .filter(|(_, t)| t.label().to_lowercase().contains(&self.search))
+            .map(|(i, _)| i)
+            .collect();
+        self.list.selected = selected
+            .and_then(|table| {
+                self.visible
+                    .iter()
+                    .position(|i| self.tables[*i].label() == table.label())
+            })
+            .unwrap_or(0);
+    }
+    pub fn len(&self) -> usize {
+        self.visible.len()
     }
     pub fn selected(&self) -> Option<&TableName> {
-        self.tables.get(self.list.selected)
+        self.tables.get(*self.visible.get(self.list.selected)?)
     }
     pub fn labels(&self) -> Vec<String> {
-        self.tables.iter().map(TableName::label).collect()
+        self.visible
+            .iter()
+            .map(|i| self.tables[*i].label())
+            .collect()
     }
     /// The view `step` tabs after the current one, wrapping around.
     pub fn view_after(&self, step: usize) -> TableView {
@@ -39,8 +68,11 @@ impl TableBrowser {
         TableView::ALL.get(i).copied()
     }
     pub fn draw(&mut self, frame: &mut Frame, area: Rect, focused: bool) {
-        let items = self.tables.iter().map(|t| (t.label(), Style::default()));
-        let block = panel(" Tables · Enter view · E edit ", focused);
+        let items = self
+            .visible
+            .iter()
+            .map(|i| Line::from(self.tables[*i].label()));
+        let block = panel(" Tables · / search ", focused);
         self.list.draw(frame, area, block, items);
     }
     /// Draws the view tabs and returns the area below them.

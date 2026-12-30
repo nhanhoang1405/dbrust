@@ -1,5 +1,6 @@
 //! Colors and small widgets shared by every screen.
 
+use crossterm::event::KeyCode;
 use ratatui::{prelude::*, widgets::*};
 use ratatui_textarea::{CursorMove, TextArea};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
@@ -128,12 +129,31 @@ fn drop_columns(value: &str, n: usize) -> String {
         .collect()
 }
 
+/// Removes the first `n` display columns of a line.
+fn shift(line: Line<'_>, mut n: usize) -> Line<'_> {
+    if n == 0 {
+        return line;
+    }
+    let style = line.style;
+    let spans = line.spans.into_iter().filter_map(|span| {
+        let width = span.width();
+        if width <= n {
+            n -= width;
+            return None;
+        }
+        let rest = drop_columns(&span.content, std::mem::take(&mut n));
+        Some(Span::styled(rest, span.style))
+    });
+    Line::from_iter(spans).style(style)
+}
+
 /// A selectable list that also scrolls sideways.
 #[derive(Default)]
 pub struct ScrollList {
     pub selected: usize,
     x: usize,
-    state: ListState,
+    /// The first visible item.
+    top: usize,
     area: Rect,
 }
 impl ScrollList {
@@ -143,30 +163,38 @@ impl ScrollList {
             ..Self::default()
         };
     }
+    fn height(&self) -> usize {
+        self.area.height.saturating_sub(2).max(1) as usize
+    }
     pub fn clamp(&mut self, len: usize) {
         self.selected = self.selected.min(len.saturating_sub(1));
     }
-    pub fn up(&mut self) {
-        self.selected = self.selected.saturating_sub(1);
-    }
-    pub fn down(&mut self, len: usize) {
-        self.selected += 1;
+    /// Moves the selection. Returns whether the key does that.
+    pub fn key(&mut self, code: KeyCode, len: usize) -> bool {
+        self.selected = match code {
+            KeyCode::Up => self.selected.saturating_sub(1),
+            KeyCode::Down => self.selected + 1,
+            KeyCode::PageUp => self.selected.saturating_sub(self.height()),
+            KeyCode::PageDown => self.selected + self.height(),
+            KeyCode::Home => 0,
+            KeyCode::End => len,
+            _ => return false,
+        };
         self.clamp(len);
+        true
     }
     pub fn click(&mut self, row: u16, len: usize) {
-        self.selected = self.state.offset() + row.saturating_sub(self.area.y + 1) as usize;
+        self.selected = self.top + row.saturating_sub(self.area.y + 1) as usize;
         self.clamp(len);
     }
     /// Scrolls the view and keeps the selection inside it.
     pub fn scroll(&mut self, dy: i16, dx: i16, labels: &[String]) {
-        let height = self.area.height.saturating_sub(2) as usize;
-        let top = self
-            .state
-            .offset()
+        let height = self.height();
+        self.top = self
+            .top
             .saturating_add_signed(dy as isize)
             .min(labels.len().saturating_sub(height));
-        *self.state.offset_mut() = top;
-        self.selected = self.selected.clamp(top, top + height.max(1) - 1);
+        self.selected = self.selected.clamp(self.top, self.top + height - 1);
         self.clamp(labels.len());
         if dx != 0 {
             let widest = labels.iter().map(|l| l.width()).max().unwrap_or(0);
@@ -174,26 +202,36 @@ impl ScrollList {
             self.x = self.x.saturating_add_signed(dx as isize).min(max);
         }
     }
-    pub fn draw(
+    /// Draws only the visible items, because a list can have thousands.
+    pub fn draw<'a>(
         &mut self,
         frame: &mut Frame,
         area: Rect,
         block: Block<'_>,
-        items: impl Iterator<Item = (String, Style)>,
+        items: impl ExactSizeIterator<Item = Line<'a>>,
     ) {
         self.area = area;
-        let items: Vec<ListItem> = items
-            .map(|(label, style)| ListItem::new(drop_columns(&label, self.x)).style(style))
-            .collect();
-        self.state
-            .select((!items.is_empty()).then_some(self.selected));
+        let height = self.height();
+        let last_top = items.len().saturating_sub(height);
+        self.top = self
+            .top
+            .clamp((self.selected + 1).saturating_sub(height), self.selected)
+            .min(last_top);
+        let mut state = ListState::default();
+        if items.len() > 0 {
+            state.select(Some(self.selected - self.top));
+        }
+        let visible = items
+            .skip(self.top)
+            .take(height)
+            .map(|line| ListItem::new(shift(line, self.x)));
         frame.render_stateful_widget(
-            List::new(items)
+            List::new(visible)
                 .block(block)
                 .highlight_style(selected())
                 .highlight_symbol("› "),
             area,
-            &mut self.state,
+            &mut state,
         );
     }
 }

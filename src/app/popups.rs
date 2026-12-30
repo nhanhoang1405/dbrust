@@ -126,7 +126,9 @@ pub const HELP: &[HelpSection] = &[
         "Everywhere",
         &[
             ("Tab / Shift+Tab", "Next / previous panel"),
-            ("F5 / Ctrl+Enter", "Run the editor"),
+            ("Ctrl+P", "Search all actions"),
+            ("F5 / Ctrl+Enter", "Run statement or selection"),
+            ("Shift+F5", "Run everything"),
             ("Esc", "Cancel (twice: drop connection)"),
             ("F2", "Connections"),
             ("Alt+W", "Allow or block writes"),
@@ -141,6 +143,7 @@ pub const HELP: &[HelpSection] = &[
         "Tables",
         &[
             ("Enter", "View the table"),
+            ("/", "Search the list by name"),
             ("E", "Add its query to the editor"),
             ("F6, Alt+1–5", "Rows, columns, indexes, FKs, DDL"),
         ],
@@ -149,6 +152,7 @@ pub const HELP: &[HelpSection] = &[
         "Editor",
         &[
             ("Ctrl+A / Z / Y", "Select all / undo / redo"),
+            ("Ctrl+F", "Find; Enter next, ↑ previous"),
             ("Enter", "New line"),
         ],
     ),
@@ -158,6 +162,8 @@ pub const HELP: &[HelpSection] = &[
             ("Arrows, Home, End", "Select a cell"),
             ("Enter", "Open the full value or error"),
             ("PageUp / PageDown", "Scroll by a page"),
+            ("/", "Filter the loaded rows"),
+            ("[ and ]", "Previous / next result"),
         ],
     ),
     (
@@ -167,7 +173,7 @@ pub const HELP: &[HelpSection] = &[
             ("Shift+F3", "Start a new scan"),
             ("F6, Backspace", "Tree view, up one level"),
             ("F7 / F8", "Sort / reverse order"),
-            ("F9", "Find in loaded values"),
+            ("F9", "Filter the loaded values"),
         ],
     ),
     (
