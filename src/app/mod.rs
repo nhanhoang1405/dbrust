@@ -52,7 +52,7 @@ impl Focus {
 enum Popup {
     Value(Viewer),
     Filters(Box<FilterForm>),
-    Find(TextArea<'static>),
+    Find(Box<TextArea<'static>>),
 }
 
 pub struct App {
@@ -537,7 +537,9 @@ impl App {
             Control::Tree => redis.toggle_tree(),
             Control::Sort => redis.next_sort(),
             Control::Order => redis.reverse_order(),
-            Control::Find => self.popup = Some(Popup::Find(input(&redis.value_query, false))),
+            Control::Find => {
+                self.popup = Some(Popup::Find(Box::new(input(&redis.value_query, false))))
+            }
         }
     }
     fn workspace_key(&mut self, key: KeyEvent) {
