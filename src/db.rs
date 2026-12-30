@@ -172,6 +172,8 @@ pub enum Event {
     Rows(Vec<Vec<Cell>>),
     /// Rows received beyond the display limit so far.
     Skipped(u64),
+    /// Rows written to a file so far.
+    Exported(u64),
 }
 pub type Sink<'a> = &'a mut (dyn FnMut(Event) + Send);
 
@@ -207,7 +209,7 @@ impl QueryResult {
             }
             Event::Rows(rows) => self.rows.extend(rows),
             Event::Skipped(_) => self.truncated = true,
-            Event::Statement(_) => {}
+            Event::Statement(_) | Event::Exported(_) => {}
         }
     }
 }
@@ -294,7 +296,7 @@ const FLUSH_EVERY: Duration = Duration::from_millis(50);
 const BATCH: usize = 500;
 
 macro_rules! run {
-    ($conn:expr, $sql:expr, $dialect:expr, $cell:path, $sink:expr) => {{
+    ($conn:expr, $sql:expr, $dialect:expr, $cell:path, $limit:expr, $sink:expr) => {{
         let sink: Sink<'_> = $sink;
         let mut affected = 0;
         let mut batch = vec![];
@@ -331,7 +333,7 @@ macro_rules! run {
                         // Show the first rows of a set without delay.
                         flush_at = tokio::time::Instant::now();
                     }
-                    if kept < ROW_LIMIT {
+                    if kept < $limit {
                         kept += 1;
                         let mut values = Vec::with_capacity(row.len());
                         for i in 0..row.len() {
@@ -414,16 +416,28 @@ impl Database {
             },
         )
     }
-    /// Runs one SQL statement and sends its rows to `sink` as they arrive.
+    /// Runs one SQL statement and sends its rows to `sink` as they arrive, up to `ROW_LIMIT`.
     pub async fn run(&mut self, statement: &str, sink: Sink<'_>) -> Result<Summary> {
+        self.run_up_to(ROW_LIMIT, statement, sink).await
+    }
+    /// Like `run`, but without a limit, for a `sink` that does not keep the rows.
+    pub async fn run_all(&mut self, statement: &str, sink: Sink<'_>) -> Result<Summary> {
+        self.run_up_to(usize::MAX, statement, sink).await
+    }
+    async fn run_up_to(
+        &mut self,
+        limit: usize,
+        statement: &str,
+        sink: Sink<'_>,
+    ) -> Result<Summary> {
         let start = Instant::now();
         let dialect = self.dialect();
         let affected = match self {
-            Self::Postgres(c) => run!(c, statement, dialect, postgres_cell, sink),
-            Self::Mysql(c) => run!(c, statement, dialect, mysql_cell, sink),
+            Self::Postgres(c) => run!(c, statement, dialect, postgres_cell, limit, sink),
+            Self::Mysql(c) => run!(c, statement, dialect, mysql_cell, limit, sink),
             Self::Sqlite(c) => {
                 let before = sqlite_changes(c).await?;
-                let affected = run!(c, statement, dialect, sqlite_cell, sink);
+                let affected = run!(c, statement, dialect, sqlite_cell, limit, sink);
                 if sqlite_changes(c).await? == before {
                     0
                 } else {

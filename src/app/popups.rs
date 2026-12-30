@@ -201,6 +201,7 @@ pub const HELP: &[HelpSection] = &[
             ("Arrows, Home, End", "Select a cell"),
             ("Enter", "Open the full value or error"),
             ("PageUp / PageDown", "Scroll by a page"),
+            ("C", "Copy or export rows"),
             ("Space", "Show the whole row"),
             ("S", "Sort by the selected column"),
             ("/", "Filter; SQL condition on tables"),

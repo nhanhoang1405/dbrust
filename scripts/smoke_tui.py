@@ -77,6 +77,15 @@ with tempfile.TemporaryDirectory(prefix="dbrust-smoke-") as config:
         wait_for("Pasted from clipboard")
         click(73, 39)  # Run
         wait_for("Cell [1, 1]: 99")
+        os.write(master, b"\tc")  # Copy menu for the results
+        wait_for("Copy this row as CSV")
+        os.write(master, b"to a file\r")
+        wait_for("result.csv")
+        export = Path(config, "rows.csv")
+        os.write(master, b"\x01\x1b[200~" + str(export).encode() + b"\x1b[201~\r")
+        wait_for("Exported 1 row to")
+        assert export.read_text().splitlines()[1:] == ["99"]
+        os.write(master, b"\x1b[Z")  # Back to the editor
         click(103, 39)  # Refresh
         wait_for("Table list refreshed.")
         os.write(master, b"\x1b[17~")  # F6: Columns
@@ -106,7 +115,7 @@ with tempfile.TemporaryDirectory(prefix="dbrust-smoke-") as config:
         for name in ("editor.sql", "history.jsonl"):
             assert "SELECT" in (saved / name).read_text(), name
             assert (saved / name).stat().st_mode & 0o777 == 0o600, name
-        print("PASS: startup, bracketed paste, SQLite connection, multiline query, OSC 52 copy and fallback paste, F5, schema tabs, Shift+wheel, full-value popup, footer actions, history, saved SQL, clean exit")
+        print("PASS: startup, bracketed paste, SQLite connection, multiline query, OSC 52 copy and fallback paste, F5, schema tabs, Shift+wheel, full-value popup, footer actions, CSV export, history, saved SQL, clean exit")
     finally:
         if process.poll() is None:
             os.killpg(process.pid, signal.SIGTERM)

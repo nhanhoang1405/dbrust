@@ -108,6 +108,10 @@ impl Page {
             self.number * PAGE_SIZE
         )
     }
+    /// Selects the rows of every page.
+    pub fn all_sql(&self, dialect: Dialect) -> String {
+        self.select(dialect)
+    }
     /// The same rows as a query to continue working on.
     pub fn editable_sql(&self, dialect: Dialect) -> String {
         let offset = match self.number * PAGE_SIZE {

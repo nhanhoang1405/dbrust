@@ -2,6 +2,7 @@
 
 mod actions;
 mod assist;
+mod copy;
 mod form;
 mod grid;
 mod picker;
@@ -17,6 +18,7 @@ use crate::{
     complete::{self, Columns, Schema},
     connection::{History, SavedConnection},
     db::{Event, QueryResult, Summary, TableName},
+    export::Destination,
     preview::{PAGE_SIZE, Page},
     redis_browser::{BrowserEntry, BrowserSnapshot, KeyFilter},
     schema::TableView,
@@ -28,6 +30,7 @@ use crate::{
 use actions::Action;
 use anyhow::Result;
 use assist::{Completion, Highlighter};
+use copy::{Choice, ExportForm, count_rows};
 use crossterm::event::{
     KeyCode, KeyEvent, KeyModifiers as M, MouseButton, MouseEvent, MouseEventKind,
 };
@@ -75,6 +78,7 @@ enum Task {
     Tables,
     /// Allows or blocks writes.
     Access,
+    Export,
 }
 /// The one piece of background work that can run at a time.
 struct Job {
@@ -139,6 +143,10 @@ enum Popup {
     Filters(Box<FilterForm>),
     Actions(Box<Picker>, Vec<Action>),
     PastQueries(Box<Picker>, Vec<Entry>),
+    Copy(Box<Picker>, Vec<Choice>),
+    Export(Box<ExportForm>),
+    /// Asks before replacing a file. Keeps whether to export the whole table.
+    Replace(Confirm, bool, Destination),
     AllowWrites(Confirm),
 }
 
@@ -331,6 +339,10 @@ impl App {
                 }
                 return;
             }
+            Event::Exported(rows) => {
+                self.running(&format!("Exported {rows} rows…"));
+                return;
+            }
             Event::Skipped(n) => n,
             Event::Rows(_) => 0,
         };
@@ -356,6 +368,9 @@ impl App {
                     self.results.reset(self.grid(""));
                 }
                 format!("{}{}", job.part, self.summary(summary))
+            }
+            Ok(Output::Exported(rows, path)) => {
+                format!("Exported {} to {}.", count_rows(rows), path.display())
             }
             Ok(Output::Page(summary, key)) => self.page_loaded(summary, key),
             Ok(Output::Whole(result)) => {
@@ -390,6 +405,9 @@ impl App {
                     self.results.result.rows.len()
                 )
             }
+            Err(_) if report.cancelled && job.task == Task::Export => {
+                "Cancelled. No file was written.".into()
+            }
             Err(_) if report.cancelled => {
                 if job.task == Task::Query {
                     self.results.reset(self.grid(""));
@@ -401,7 +419,7 @@ impl App {
             Err(e) if job.task == Task::Tables => {
                 format!("Cannot list tables: {}", session::error_text(&e))
             }
-            Err(e) if job.task == Task::Access => session::error_text(&e),
+            Err(e) if matches!(job.task, Task::Access | Task::Export) => session::error_text(&e),
             Err(e) => {
                 let error = session::error_text(&e);
                 let words = error.to_ascii_lowercase().replace(['-', ' '], "");
@@ -986,6 +1004,7 @@ impl App {
             KeyCode::Char('/') if !typing => Action::Search,
             KeyCode::Char(' ') if self.focus == Focus::Results => Action::ShowRow,
             KeyCode::Char('s' | 'S') if self.focus == Focus::Results => Action::SortColumn,
+            KeyCode::Char('c' | 'C') if self.focus == Focus::Results => Action::CopyRows,
             KeyCode::Char('=') if self.focus == Focus::Results => Action::MatchCell,
             KeyCode::Char('n' | 'N') if self.focus == Focus::Results => Action::NextPage,
             KeyCode::Char('p' | 'P') if self.focus == Focus::Results => Action::PreviousPage,
@@ -1018,6 +1037,7 @@ impl App {
             Action::View(view) => self.show_view(view),
             Action::NextView => self.show_view(self.tables.view_after(1)),
             Action::PreviousView => self.show_view(self.tables.view_after(4)),
+            Action::CopyRows => self.copy_menu(),
             Action::ShowRow => self.show_row(),
             Action::SortColumn => self.sort_column(),
             Action::MatchCell => self.match_cell(),
@@ -1143,8 +1163,13 @@ impl App {
             return None;
         }
         match &mut self.popup {
-            Some(Popup::Value(_) | Popup::Row(_) | Popup::AllowWrites(_)) => None,
-            Some(Popup::Actions(picker, _) | Popup::PastQueries(picker, _)) => Some(picker.text()),
+            Some(Popup::Value(_) | Popup::Row(_) | Popup::AllowWrites(_) | Popup::Replace(..)) => {
+                None
+            }
+            Some(
+                Popup::Actions(picker, _) | Popup::PastQueries(picker, _) | Popup::Copy(picker, _),
+            ) => Some(picker.text()),
+            Some(Popup::Export(form)) => Some(&mut form.text),
             Some(Popup::Filters(form)) => form.active_text(),
             None if self.connecting => self.form.active_text(),
             None if self.search.is_some() => self.search.as_mut().map(|s| &mut s.text),
@@ -1167,7 +1192,10 @@ impl App {
     /// Updates lists that depend on a text field.
     fn text_changed(&mut self) {
         self.update_search();
-        if let Some(Popup::Actions(picker, _) | Popup::PastQueries(picker, _)) = &mut self.popup {
+        if let Some(
+            Popup::Actions(picker, _) | Popup::PastQueries(picker, _) | Popup::Copy(picker, _),
+        ) = &mut self.popup
+        {
             picker.search();
         }
         if !self.connecting {
@@ -1436,7 +1464,29 @@ impl App {
             Some(Popup::PastQueries(..)) if matches!(key.code, KeyCode::Tab | KeyCode::Delete) => {
                 self.change_past_query(key.code == KeyCode::Delete);
             }
-            Some(Popup::Actions(picker, _) | Popup::PastQueries(picker, _)) => {
+            Some(Popup::Export(form)) => match key.code {
+                KeyCode::Enter => self.submit_export(),
+                KeyCode::Esc => self.popup = None,
+                _ => {
+                    form.text.input(key);
+                }
+            },
+            Some(Popup::Replace(confirm, whole_table, to)) => {
+                let (whole_table, mut to) = (*whole_table, to.clone());
+                match confirm.key(key) {
+                    Some(Answer::Yes) => {
+                        // Return to the form when it does not work out.
+                        self.export_form(whole_table, Some(&to.path));
+                        to.replace = true;
+                        self.export(whole_table, to);
+                    }
+                    Some(Answer::No) => self.export_form(whole_table, Some(&to.path)),
+                    None => {}
+                }
+            }
+            Some(
+                Popup::Actions(picker, _) | Popup::PastQueries(picker, _) | Popup::Copy(picker, _),
+            ) => {
                 let picked = picker.key(key);
                 self.picked(picked);
             }
@@ -1453,6 +1503,7 @@ impl App {
         };
         match popup {
             Some(Popup::Actions(_, actions)) => self.act(actions[i]),
+            Some(Popup::Copy(_, mut choices)) => self.copy_choice(choices.swap_remove(i)),
             Some(Popup::PastQueries(_, entries)) => {
                 self.append_to_editor(&entries[i].text);
                 self.status = "Query added to the editor. Ctrl+Z removes it.".into();
@@ -1610,11 +1661,17 @@ impl App {
                     let action = form.click(point);
                     self.filter_action(action);
                 }
-                Popup::Actions(picker, _) | Popup::PastQueries(picker, _) => {
+                Popup::Export(form) if click => form.click(point),
+                Popup::Actions(picker, _)
+                | Popup::PastQueries(picker, _)
+                | Popup::Copy(picker, _) => {
                     let picked = picker.mouse(mouse);
                     self.picked(picked);
                 }
-                Popup::Filters(_) | Popup::AllowWrites(_) => {}
+                Popup::Filters(_)
+                | Popup::AllowWrites(_)
+                | Popup::Export(_)
+                | Popup::Replace(..) => {}
             }
         } else {
             self.workspace_mouse(mouse, point);
@@ -1745,8 +1802,13 @@ impl App {
         match &mut self.popup {
             Some(Popup::Value(viewer) | Popup::Row(viewer)) => viewer.draw(frame, area),
             Some(Popup::Filters(form)) => form.draw(frame, area),
-            Some(Popup::AllowWrites(confirm)) => confirm.draw(frame, area),
-            Some(Popup::Actions(picker, _) | Popup::PastQueries(picker, _)) => {
+            Some(Popup::AllowWrites(confirm) | Popup::Replace(confirm, ..)) => {
+                confirm.draw(frame, area);
+            }
+            Some(Popup::Export(form)) => form.draw(frame, area),
+            Some(
+                Popup::Actions(picker, _) | Popup::PastQueries(picker, _) | Popup::Copy(picker, _),
+            ) => {
                 picker.draw(frame, area);
             }
             None => {}

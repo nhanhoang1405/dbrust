@@ -17,6 +17,7 @@ pub enum Action {
     View(TableView),
     NextView,
     PreviousView,
+    CopyRows,
     ShowRow,
     SortColumn,
     MatchCell,
@@ -53,6 +54,7 @@ const ACTIONS: &[(Action, &str, &str, For)] = &[
         "Shift+F5",
         For::Both,
     ),
+    (Action::CopyRows, "Copy or export rows", "C", For::Both),
     (
         Action::ShowRow,
         "Show the whole selected row",

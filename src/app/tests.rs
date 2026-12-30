@@ -1422,3 +1422,137 @@ async fn sql_is_colored_without_hiding_the_cursor() {
     let cursor = &buffer[(area.x + 1 + 19, area.y + 2)];
     assert!(cursor.modifier.contains(Modifier::REVERSED));
 }
+/// Chooses the entry of the copy menu that contains every word.
+fn choose_copy(a: &mut App, words: &str) {
+    a.focus = Focus::Results;
+    press(a, KeyCode::Char('c'));
+    assert!(matches!(a.popup, Some(Popup::Copy(..))), "{}", a.status);
+    a.paste(words);
+    press(a, KeyCode::Enter);
+}
+#[tokio::test]
+async fn rows_are_copied_as_they_are_shown() {
+    let mut a = sqlite_app(
+        "CREATE TABLE \"my list\"(id INTEGER PRIMARY KEY, note TEXT);
+         INSERT INTO \"my list\" VALUES (1, 'b'), (2, NULL), (3, 'it''s')",
+    )
+    .await;
+    a.focus = Focus::Results;
+    press(&mut a, KeyCode::Char('c'));
+    assert!(a.popup.is_none() && a.status.contains("no rows"));
+    a.focus = Focus::Browser;
+    press(&mut a, KeyCode::Enter);
+    wait_for_work(&mut a).await;
+    a.focus = Focus::Results;
+    press(&mut a, KeyCode::Char('c'));
+    for (width, height) in [(55, 26), (120, 40)] {
+        let shown = screen(&mut a, width, height);
+        for part in [
+            "Copy this row as CSV",
+            "Copy 3 rows as INSERT",
+            "whole table",
+        ] {
+            assert!(shown.contains(part), "missing {part}:\n{shown}");
+        }
+    }
+    press(&mut a, KeyCode::Esc);
+    choose_copy(&mut a, "3 rows insert");
+    assert_eq!(
+        a.clipboard.paste().unwrap(),
+        "INSERT INTO \"my list\" (\"id\", \"note\") VALUES\n(1, 'b'),\n(2, NULL),\n(3, 'it''s');\n"
+    );
+    assert_eq!(a.status, "Copied 3 rows as INSERT.");
+    press(&mut a, KeyCode::Down);
+    choose_copy(&mut a, "this row json");
+    assert_eq!(a.clipboard.paste().unwrap(), "{\"id\":2,\"note\":null}");
+
+    // Local sorting and filtering apply, and the status says what is missing.
+    run_sql(&mut a, "SELECT id, note FROM \"my list\"").await;
+    a.focus = Focus::Results;
+    press(&mut a, KeyCode::Char('s'));
+    press(&mut a, KeyCode::Char('s'));
+    a.results.set_filter("t");
+    choose_copy(&mut a, "copy 1 row csv");
+    assert_eq!(a.clipboard.paste().unwrap(), "id,note\n3,it's\n");
+    assert_eq!(a.status, "Copied 1 row as CSV (filtered).");
+    choose_copy(&mut a, "this row insert");
+    assert!(a.status.contains("Replace table_name"));
+}
+#[tokio::test]
+async fn exports_ask_before_replacing_and_cover_the_whole_table() {
+    let dir = std::env::temp_dir().join(format!("dbrust-export-app-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut a = sqlite_app(
+        "CREATE TABLE people(id INTEGER PRIMARY KEY);
+         WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 12000)
+         INSERT INTO people SELECT i FROM n",
+    )
+    .await;
+    a.focus = Focus::Browser;
+    press(&mut a, KeyCode::Enter);
+    wait_for_work(&mut a).await;
+    let path = dir.join("people.csv");
+    let lines = || std::fs::read_to_string(&path).unwrap().lines().count();
+    let name = |a: &mut App, path: &std::path::Path| {
+        a.key(ctrl('a'));
+        a.paste(&path.display().to_string());
+    };
+    choose_copy(&mut a, "whole table");
+    assert!(screen(&mut a, 55, 26).contains("people.csv"));
+    name(&mut a, &dir.join("people.txt"));
+    press(&mut a, KeyCode::Enter);
+    assert!(a.status.contains(".csv or .json") && a.popup.is_some());
+    for (width, height) in [(55, 26), (120, 40)] {
+        assert!(screen(&mut a, width, height).contains("End the file name"));
+    }
+    name(&mut a, &path);
+    press(&mut a, KeyCode::Enter);
+    wait_for_work(&mut a).await;
+    assert_eq!(lines(), 12_001);
+    assert!(
+        a.status.starts_with("Exported 12000 rows to "),
+        "{}",
+        a.status
+    );
+    // The page on screen did not change.
+    assert_eq!(a.results.len(), 1000);
+
+    // Only the loaded rows this time. Saying no returns to the name.
+    choose_copy(&mut a, "export 1000");
+    name(&mut a, &path);
+    press(&mut a, KeyCode::Enter);
+    assert!(screen(&mut a, 55, 26).contains("Replace the file?"));
+    press(&mut a, KeyCode::Esc);
+    assert!(matches!(a.popup, Some(Popup::Export(_))));
+    assert_eq!(lines(), 12_001);
+    press(&mut a, KeyCode::Enter);
+    press(&mut a, KeyCode::Enter);
+    assert!(a.popup.is_none(), "{}", a.status);
+    assert_eq!(lines(), 1001);
+    assert!(a.status.contains("1000 rows (this page)"), "{}", a.status);
+
+    // A folder that does not exist keeps the form open.
+    choose_copy(&mut a, "export 1000");
+    name(&mut a, &dir.join("missing/people.json"));
+    press(&mut a, KeyCode::Enter);
+    assert!(matches!(a.popup, Some(Popup::Export(_))));
+    assert!(a.status.contains("Cannot write"), "{}", a.status);
+    press(&mut a, KeyCode::Esc);
+
+    // Cancelling leaves the earlier file and no other.
+    if let Some(open) = &mut a.open_table {
+        let slow = "id IN (WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n) SELECT i FROM n)";
+        open.page.condition = slow.into();
+    }
+    choose_copy(&mut a, "whole table");
+    name(&mut a, &dir.join("slow.csv"));
+    press(&mut a, KeyCode::Enter);
+    assert!(a.busy());
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    press(&mut a, KeyCode::Esc);
+    wait_for_work(&mut a).await;
+    assert_eq!(a.status, "Cancelled. No file was written.");
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+    assert_eq!(a.results.len(), 1000);
+    std::fs::remove_dir_all(dir).unwrap();
+}

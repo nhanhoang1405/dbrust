@@ -5,6 +5,7 @@ use crate::{
     complete::Columns,
     connection,
     db::{Database, Event, QueryResult, Sink, Summary, TableName},
+    export::{Destination, Export},
     preview::{self, Page},
     redis_browser::{BrowserSnapshot, KeyFilter},
     schema::{self, TableView},
@@ -14,13 +15,14 @@ use anyhow::{Context, Result, anyhow, bail};
 use sqlx::postgres::{PgDatabaseError, PgErrorPosition};
 use std::{
     ops::Range,
+    path::PathBuf,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 use unicode_width::UnicodeWidthStr;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -77,6 +79,8 @@ pub enum Work {
     Inspect(TableName, TableView),
     /// Loads one page of a table.
     Page(Box<Page>),
+    /// Writes the rows of every page to a file.
+    Export(Box<Page>, Destination),
     Tables {
         filter: KeyFilter,
         restart: bool,
@@ -97,6 +101,8 @@ pub enum Output {
     },
     /// Like `Done`, with the key columns that were looked up for the page.
     Page(Summary, Vec<String>),
+    /// The number of rows in the new file.
+    Exported(u64, PathBuf),
     AccessChanged,
 }
 pub struct Report {
@@ -323,6 +329,12 @@ impl Session {
                 let sql = page.sql(self.db.dialect());
                 Ok(Output::Page(self.statement(&sql, sink).await?, key))
             }
+            Work::Export(page, to) => {
+                let export = Export::create(&to)?;
+                let sql = page.all_sql(self.db.dialect());
+                let rows = self.export_to(export, &sql, sink).await?;
+                Ok(Output::Exported(rows, to.path))
+            }
             Work::Tables { filter, restart } => {
                 self.db.configure_redis(filter, restart)?;
                 let tables = self.db.tables().await;
@@ -347,6 +359,48 @@ impl Session {
             .await?;
         let names = found.rows.iter().filter_map(|row| row.first());
         Ok(names.map(ToString::to_string).collect())
+    }
+    /// Writes the rows of a query to a file as they arrive.
+    pub async fn export_to(
+        &mut self,
+        mut export: Export,
+        sql: &str,
+        sink: Sink<'_>,
+    ) -> Result<u64> {
+        let failed = Notify::new();
+        let mut failure = None;
+        let mut reported = Instant::now();
+        let mut write = |event: Event| {
+            if failure.is_some() {
+                return;
+            }
+            if let Err(e) = export.apply(&event) {
+                failure = Some(e);
+                failed.notify_one();
+            } else if reported.elapsed() >= Duration::from_millis(200) {
+                reported = Instant::now();
+                sink(Event::Exported(export.rows()));
+            }
+        };
+        let canceller = self.canceller.clone();
+        let outcome = {
+            let work = self.db.run_all(sql, &mut write);
+            tokio::pin!(work);
+            tokio::select! {
+                outcome = &mut work => outcome,
+                // Nothing more can be written, so do not wait for the remaining rows.
+                () = failed.notified() => {
+                    let _ = canceller.cancel().await;
+                    work.await
+                }
+            }
+        };
+        self.track_transaction(sql, outcome.is_ok()).await;
+        if let Some(e) = failure {
+            return Err(e.context("The export stopped"));
+        }
+        outcome?;
+        export.finish()
     }
     async fn change_access(&mut self, read_only: bool) -> Result<Output> {
         if self.state.transaction != Transaction::None {

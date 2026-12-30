@@ -2,7 +2,7 @@
 
 dbrust is built first as a daily tool for its author. PostgreSQL comes first and Redis second; MySQL and SQLite get correctness fixes but do not drive new features. SQL features come before new Redis features.
 
-Each step is one pull request that can be used and merged on its own.
+Each step can be used on its own. All eight are done.
 
 1. **Correct values:** show the server's own text for every type, keep real NULLs and column types, and run CI against PostgreSQL, MySQL, MariaDB, and Redis.
 2. **Bug fixes**

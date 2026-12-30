@@ -79,6 +79,7 @@ The workspace has a table browser, multiline SQL editor, results grid with schem
 | F5 / Ctrl+Enter | Run the selection, or the statement at the cursor, from any panel |
 | Shift+F5 | Run every statement in the editor |
 | / | Search the table or key list; in results, type a condition for a table or filter the loaded rows |
+| C in results | Copy rows or export them to a file |
 | Space in results | Show the whole row, with JSON indented; Left/Right show other rows |
 | S in results | Sort by the selected column: ascending, descending, original order |
 | = in results | Keep only rows with the selected value |
@@ -136,7 +137,7 @@ Opening a table shows 1,000 rows at a time, ordered by its primary key. Sorting,
 
 Results of your own SQL sort and filter only the rows that were loaded, and dbrust says that too.
 
-Columns fit their content up to 40 characters, or more when there is room, with horizontal scrolling. The selected cell appears on the result panel's bottom border. Enter opens a scrollable full-value viewer. Export is not implemented yet.
+Columns fit their content up to 40 characters, or more when there is room, with horizontal scrolling. The selected cell appears on the result panel's bottom border. Enter opens a scrollable full-value viewer.
 
 ### Suggestions
 
@@ -165,6 +166,18 @@ Ctrl+C copies the selected result cell, full opened value, selected key/table na
 Ctrl+C sends text to the terminal's system clipboard using OSC 52 and keeps a copy inside dbrust. The terminal must allow OSC 52 clipboard writes. Ctrl+V uses the desktop clipboard when available and falls back to the internal copy. Set `DBRUST_CLIPBOARD=internal` to use only the internal clipboard. Terminal-managed paste (often Ctrl+Shift+V) also works in remote sessions. Ctrl+Q quits.
 
 The same shortcuts work in PostgreSQL, MySQL, and SQLite: copy a result cell or table name, then Shift+Tab/Tab to the SQL editor and Ctrl+V. Query selections and multiline SQL can also be copied and pasted. The SQL terminal smoke test copies a query from a result cell, pastes it into the editor, and executes it.
+
+### Copy rows and export files
+
+C in the results lists every way to take rows out of dbrust:
+
+- Copy the selected row, or all rows shown, as CSV, JSON, Markdown, or `INSERT` statements. `INSERT` uses the open table's name, or `table_name` for results of your own SQL.
+- Export the rows shown to a file. A name ending in `.csv` or `.json` chooses the format, and `~/` stands for your home folder.
+- Export the whole open table, with its condition and sorting. Rows go straight from the server to the file, so the table does not have to fit in memory. Esc cancels.
+
+Rows are copied and exported in the order shown, after any local filter. dbrust says when they are only one page, a filtered part, or a result that was cut off at 10,000 rows. A file appears only once it is complete, and dbrust asks before replacing one.
+
+In CSV, an empty field is NULL and `""` is an empty text. JSON keeps numbers digit for digit, and repeated column names get a number. Very large copies may not get through a remote terminal; export a file instead.
 
 ## Table schema views
 
@@ -208,9 +221,9 @@ cargo build --locked
 python3 scripts/smoke_tui.py
 ```
 
-The Python smoke test uses a real Unix pseudo-terminal, an isolated config directory, and SQLite in memory. It exercises connection entry, bracketed paste, multiline SQL execution, function keys, history creation, saved editor text, and clean exit.
+The Python smoke test uses a real Unix pseudo-terminal, an isolated config directory, and SQLite in memory. It exercises connection entry, bracketed paste, multiline SQL execution, function keys, history creation, CSV export, saved editor text, and clean exit.
 
-Nineteen server integration tests are explicitly ignored in the default run. Run them against dedicated test databases:
+Twenty-one server integration tests are explicitly ignored in the default run. Run them against dedicated test databases:
 
 ```sh
 DBRUST_TEST_POSTGRES_URL='postgres://user:password@localhost/testdb' \
@@ -236,6 +249,7 @@ Planned work is listed in [docs/roadmap.md](docs/roadmap.md).
 - `src/app/form.rs`, `tables.rs`, `redis_panel.rs`, `grid.rs`, `results.rs`, `popups.rs`: connection form, table list, Redis screens, result grid, result tabs, and popups.
 - `src/app/actions.rs`, `picker.rs`: the action list and its searchable popup.
 - `src/app/assist.rs`: syntax colors and the suggestion list. `src/complete.rs` finds the suggestions.
+- `src/app/copy.rs`: the copy menu and the export form. `src/export.rs` writes the formats and files.
 - `src/app/ui.rs`: colors and shared widgets. `src/app/tests.rs`: screen tests.
 - `src/connection.rs`: URL construction, credential removal, and history persistence.
 - `src/db.rs`: native database connections, schema listing, query streaming, value rendering, and integration tests.

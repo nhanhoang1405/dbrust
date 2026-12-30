@@ -3,6 +3,7 @@ mod clipboard;
 mod complete;
 mod connection;
 mod db;
+mod export;
 mod json;
 mod preview;
 mod redis_browser;
