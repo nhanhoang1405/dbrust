@@ -68,8 +68,9 @@ with tempfile.TemporaryDirectory(prefix="dbrust-smoke-") as config:
         os.write(master, b"\x01\x0b\x1b[200~CREATE TABLE demo (id INTEGER, name TEXT);\nINSERT INTO demo VALUES (42, 'hello'), (43, 'world');\nSELECT * FROM demo;\x1b[201~")
         os.write(master, b"\x1b[15~")  # F5
         wait_for("2 rows")
-        os.write(master, b"\x1b[Z\x01\x1b[200~SELECT 'SELECT 99 AS copied_answer;' AS query_text;\x1b[201~\x1b[15~")
+        os.write(master, b"\x01\x1b[200~SELECT 'SELECT 99 AS copied_answer;' AS query_text;\x1b[201~\x1b[15~")
         wait_for("Cell [1, 1]: SELECT 99 AS copied_answer;")
+        os.write(master, b"\t")  # Focus stays in the editor until Tab
         os.write(master, b"\x03")  # Ctrl+C copies the selected SQL result cell
         wait_for(b"\x1b]52;c;" + base64.b64encode(b"SELECT 99 AS copied_answer;") + b"\x1b\\")
         os.write(master, b"\x1b[Z\x01\x16")  # SQL editor, select all, Ctrl+V
@@ -83,6 +84,7 @@ with tempfile.TemporaryDirectory(prefix="dbrust-smoke-") as config:
         os.write(master, b"\x1b[<68;80;24M")  # Shift+wheel down over results
         os.write(master, b"\x1b5")  # Alt+5: DDL
         wait_for("definition")
+        os.write(master, b"\t")  # Editor to Results
         os.write(master, b"\x1b[C\x1b[C\r")  # Full DDL cell
         wait_for("Full value")
         os.write(master, b"\r")  # Close full-value popup
@@ -90,7 +92,7 @@ with tempfile.TemporaryDirectory(prefix="dbrust-smoke-") as config:
         history = Path(config, "dbrust", "connections.json")
         assert "sqlite::memory:" in history.read_text()
         click(116, 39)  # Help
-        wait_for("Navigate with Tab")
+        wait_for("Everywhere")
         os.write(master, b"\r")
         wait_for("SQL editor")
         click(86, 39)  # Connections

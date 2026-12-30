@@ -52,7 +52,7 @@ keydb://localhost:6379/0
 
 URL credentials must be percent-encoded. Manual fields accept literal credentials, including punctuation, spaces, and percent signs.
 
-Successful connections are stored in the platform config directory, normally `~/.config/dbrust/connections.json` on Linux (respects `XDG_CONFIG_HOME`). The most recent 20 distinct connections are retained. Password components and password query parameters are removed before saving; Unix history files use mode `0600`. Usernames, database names, hosts, and other connection options are retained. Passwords stay in memory only for connection entry and execution; there is no credential vault integration.
+Successful connections are stored in the platform config directory, normally `~/.config/dbrust/connections.json` on Linux (respects `XDG_CONFIG_HOME`). The most recent 20 distinct connections are retained. Password components and password query parameters are removed before saving; Unix history files use mode `0600`. Usernames, database names, hosts, and other connection options are retained. Entries that dbrust cannot read are skipped and kept in the file; a file that is not valid JSON is renamed to `connections.json.invalid` at the next successful connection. Passwords stay in memory only for connection entry and execution; there is no credential vault integration.
 
 ## Work with SQL
 
@@ -62,7 +62,8 @@ The workspace has a table browser, multiline SQL editor, results grid with schem
 | --- | --- |
 | Tab / Shift+Tab | Cycle Browser → Editor → Results, or reverse; Run is excluded |
 | Arrows | Select tables/cells, or move the editor cursor |
-| Enter on a table | Load and execute a preview of up to 1,000 rows |
+| Enter on a table | View up to 1,000 rows and move to Results. The editor is not changed |
+| E on a table | Add the table's preview query to the end of the editor |
 | Enter in the editor | Insert a newline |
 | F5 / Ctrl+Enter | Execute from any workspace panel; Run also accepts mouse clicks |
 | Enter in results | Open the full cell value, with wrapping and scrolling |
@@ -98,7 +99,7 @@ The terminal must forward mouse events to the application. Some terminal emulato
 
 PostgreSQL, MySQL, and SQLite use native SQLx connections. A persistent connection preserves session state and explicit transactions. Queries run asynchronously while the UI remains responsive, with one database operation at a time. SQL is submitted as written, including writes and multiple statements; no confirmation is added. Earlier statements can succeed before a later statement fails. Use SQL transactions when you need atomic changes.
 
-The grid retains up to 10,000 rows from the last **nonempty** result set. It drains the entire query stream so submitted statements complete, including statements after the display cap. Use SQL `LIMIT` to reduce server work and transfer volume. Multiple result sets are not individually selectable. Empty standalone `SELECT` queries retain their column headers.
+The grid retains up to 10,000 rows from the last query in the script, or shows its column headers when it has no rows. When the script ends with a statement that returns nothing, such as `INSERT` or `COMMIT`, the latest query result stays visible. A failed query replaces the grid with its error; Enter opens the full message. It drains the entire query stream so submitted statements complete, including statements after the display cap. Use SQL `LIMIT` to reduce server work and transfer volume. Multiple result sets are not individually selectable.
 
 Columns have a fixed display width with horizontal scrolling. The selected cell appears on the result panel's bottom border. Enter opens a scrollable full-value viewer. Query cancellation, autocomplete, syntax highlighting, export, and saved query history are not implemented yet.
 
@@ -122,7 +123,7 @@ The same shortcuts work in PostgreSQL, MySQL, and SQLite: copy a result cell or 
 
 Select a table and use F6, 1–5 outside the editor, Alt+1–5, or the clickable result tabs. Records previews data; Columns shows types, nullability, defaults, and available driver metadata; Indexes and Foreign keys show definitions or field mappings. DDL shows SQLite table/index/trigger SQL and MySQL `SHOW CREATE TABLE`. PostgreSQL DDL lists catalog-derived column and constraint definitions, including defaults, generated columns, and identities; it is an inspection view, not a complete schema export.
 
-Schema browsing does not replace editor text. Switching back to Records loads the selected table's preview query. Empty metadata views keep their column headers.
+Schema browsing does not replace editor text. Empty metadata views keep their column headers.
 
 ## Redis, Valkey, and KeyDB
 
@@ -162,7 +163,7 @@ python3 scripts/smoke_tui.py
 
 The Python smoke test uses a real Unix pseudo-terminal, an isolated config directory, and SQLite in memory. It exercises connection entry, bracketed paste, multiline SQL execution, function keys, history creation, and clean exit.
 
-Seven server integration tests are explicitly ignored in the default run. Run them against dedicated test databases:
+Eight server integration tests are explicitly ignored in the default run. Run them against dedicated test databases:
 
 ```sh
 DBRUST_TEST_POSTGRES_URL='postgres://user:password@localhost/testdb' \
@@ -188,6 +189,7 @@ Planned work is listed in [docs/roadmap.md](docs/roadmap.md).
 - `src/connection.rs`: URL construction, credential removal, and history persistence.
 - `src/db.rs`: native database connections, schema listing, query streaming, value rendering, and integration tests.
 - `src/schema.rs`: driver-specific columns, indexes, foreign keys, and definitions.
+- `src/sql.rs`: SQL tokenizer and statement splitter.
 - `src/redis_db.rs`: bounded SCAN browser, pipelined metadata, typed previews, Redis commands, and integration tests.
 - `src/redis_browser.rs`: key filters, TTL predicates, namespace grouping, and sorting.
 

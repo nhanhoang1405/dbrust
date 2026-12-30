@@ -544,5 +544,10 @@ mod tests {
         store.restart();
         assert_eq!(store.snapshot().scanned, 0);
         assert!(store.snapshot().keys.is_empty());
+        let mut pipe = redis::pipe();
+        for i in 0..1500 {
+            pipe.cmd("DEL").arg(format!("paging:{i}")).ignore();
+        }
+        let _: () = pipe.query_async(&mut store.connection).await.unwrap();
     }
 }

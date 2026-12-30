@@ -1,3 +1,4 @@
+use crate::sql::{self, Dialect};
 use anyhow::{Result, anyhow, bail};
 use futures_util::TryStreamExt;
 use sqlx::{Column, Connection, Either, Executor, Row, TypeInfo, ValueRef};
@@ -173,15 +174,17 @@ fn sqlite_cell(row: &sqlx::sqlite::SqliteRow, i: usize) -> Result<Cell> {
     })
 }
 macro_rules! execute {
-    ($conn:expr, $sql:expr, $cell:path) => {{
+    ($conn:expr, $sql:expr, $dialect:expr, $cell:path) => {{
         let mut result = QueryResult::default();
         let mut stream = sqlx::raw_sql($sql).fetch_many(&mut *$conn);
         let mut new_set = true;
+        let mut last_was_empty = false;
         while let Some(item) = stream.try_next().await? {
             match item {
                 Either::Left(done) => {
                     result.affected += done.rows_affected();
                     result.statements += 1;
+                    last_was_empty = new_set;
                     new_set = true;
                 }
                 Either::Right(row) => {
@@ -204,23 +207,36 @@ macro_rules! execute {
             }
         }
         drop(stream);
-        // Describe only a successful, single SELECT. Preparing a multi-statement
-        // script on PostgreSQL would itself fail and abort an open transaction.
-        if result.columns.is_empty()
-            && result.statements == 1
-            && $sql
-                .split_whitespace()
-                .next()
-                .is_some_and(|word| word.eq_ignore_ascii_case("select"))
+        // A query without rows arrives like an UPDATE, so ask what the last statement
+        // returns. Otherwise an earlier result would be shown in its place.
+        if last_was_empty
+            && let Some(last) = sql::statements($sql, $dialect).pop()
+            && returns_rows(&$sql[last.clone()], $dialect)
+            && let Ok(description) = (&mut *$conn).describe(&$sql[last]).await
+            && !description.columns().is_empty()
         {
-            if let Ok(description) = (&mut *$conn).describe($sql).await {
-                result.columns = column_info(description.columns());
-            }
+            result.columns = column_info(description.columns());
+            result.rows.clear();
+            result.truncated = false;
         }
         result
     }};
 }
+/// Statements that are safe to describe after they ran. Describing never executes them.
+fn returns_rows(statement: &str, dialect: Dialect) -> bool {
+    matches!(
+        sql::first_word(statement, dialect).as_str(),
+        "SELECT" | "WITH" | "VALUES" | "TABLE" | "SHOW" | "PRAGMA"
+    )
+}
 impl Database {
+    pub fn dialect(&self) -> Dialect {
+        match self {
+            Self::Mysql(_) => Dialect::Mysql,
+            Self::Sqlite(_) => Dialect::Sqlite,
+            Self::Postgres(_) | Self::Redis(_) => Dialect::Postgres,
+        }
+    }
     pub async fn connect(url: &str) -> Result<Self> {
         Ok(
             if url.starts_with("postgres:") || url.starts_with("postgresql:") {
@@ -247,10 +263,11 @@ impl Database {
             return store.execute(sql).await;
         }
         let start = Instant::now();
+        let dialect = self.dialect();
         let mut result = match self {
-            Self::Postgres(c) => execute!(c, sql, postgres_cell),
-            Self::Mysql(c) => execute!(c, sql, mysql_cell),
-            Self::Sqlite(c) => execute!(c, sql, sqlite_cell),
+            Self::Postgres(c) => execute!(c, sql, dialect, postgres_cell),
+            Self::Mysql(c) => execute!(c, sql, dialect, mysql_cell),
+            Self::Sqlite(c) => execute!(c, sql, dialect, sqlite_cell),
             Self::Redis(_) => unreachable!(),
         };
         result.elapsed_ms = start.elapsed().as_millis();
@@ -304,7 +321,7 @@ impl Database {
         let sql = match self {
             Self::Redis(_) => unreachable!(),
             Self::Postgres(_) => {
-                "SELECT table_schema, table_name FROM information_schema.tables WHERE table_schema NOT IN ('pg_catalog', 'information_schema') ORDER BY table_schema, table_name"
+                "SELECT table_schema::text, table_name::text FROM information_schema.tables WHERE table_schema NOT IN ('pg_catalog', 'information_schema') UNION ALL SELECT schemaname::text, matviewname::text FROM pg_matviews ORDER BY 1, 2"
             }
             Self::Mysql(_) => {
                 "SELECT table_schema, table_name FROM information_schema.tables WHERE table_schema = DATABASE() ORDER BY table_name"
@@ -367,6 +384,27 @@ mod tests {
         assert!(db.execute(&tables[0].preview_sql(false)).await.is_ok());
         assert!(db.execute("SELECT invalid FROM missing").await.is_err());
         assert!(db.execute("SELECT 1").await.is_ok());
+    }
+    #[tokio::test]
+    async fn a_last_query_without_rows_replaces_earlier_results() {
+        let mut db = Database::connect("sqlite::memory:").await.unwrap();
+        for (script, columns, rows) in [
+            ("SELECT 1 AS a; SELECT 2 AS b WHERE 0", vec!["b"], 0),
+            (
+                "WITH x AS (SELECT 1 AS id) SELECT id FROM x WHERE 0",
+                vec!["id"],
+                0,
+            ),
+            (
+                "SELECT 1 AS a; CREATE TABLE t(id INTEGER); -- done",
+                vec!["a"],
+                1,
+            ),
+            ("SELECT 1 AS a; INSERT INTO t VALUES (1)", vec!["a"], 1),
+        ] {
+            let r = db.execute(script).await.unwrap();
+            assert_eq!((names(&r), r.rows.len()), (columns, rows), "{script}");
+        }
     }
     #[tokio::test]
     async fn result_memory_is_bounded() {
@@ -503,6 +541,36 @@ mod tests {
         let r = db.execute("SELECT NULL::int[]").await.unwrap();
         assert!(r.rows[0][0].is_null());
         assert_eq!(r.columns[0].type_name, "INT4[]");
+    }
+    #[tokio::test]
+    #[ignore = "requires DBRUST_TEST_POSTGRES_URL"]
+    async fn postgres_lists_and_inspects_materialized_views_when_configured() {
+        let url = std::env::var("DBRUST_TEST_POSTGRES_URL").expect("Set DBRUST_TEST_POSTGRES_URL");
+        let mut db = Database::connect(&url).await.unwrap();
+        db.execute("DROP SCHEMA IF EXISTS dbrust_views CASCADE; CREATE SCHEMA dbrust_views; CREATE MATERIALIZED VIEW dbrust_views.totals AS SELECT 1::numeric(6,2) AS amount")
+            .await
+            .unwrap();
+        let tables = db.tables().await.unwrap();
+        let view = tables.iter().find(|t| t.name == "totals").cloned();
+        let view = view.expect("materialized view is listed");
+        let columns = db
+            .inspect(&view, crate::schema::TableView::Columns)
+            .await
+            .unwrap();
+        assert_eq!(columns.rows[0][1..3], ["amount", "numeric(6,2)"]);
+        let definition = db
+            .inspect(&view, crate::schema::TableView::Definition)
+            .await
+            .unwrap();
+        assert!(
+            definition
+                .rows
+                .iter()
+                .any(|r| r[0] == "view" && r[2].as_str().contains("SELECT"))
+        );
+        db.execute("DROP SCHEMA dbrust_views CASCADE")
+            .await
+            .unwrap();
     }
     #[tokio::test]
     #[ignore = "requires DBRUST_TEST_MYSQL_URL"]

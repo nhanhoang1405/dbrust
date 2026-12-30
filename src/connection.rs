@@ -145,6 +145,10 @@ fn encode_component(value: &str) -> String {
 pub struct History {
     pub entries: Vec<SavedConnection>,
     pub path: PathBuf,
+    /// Entries this version cannot read. They are written back unchanged.
+    unreadable: Vec<serde_json::Value>,
+    /// Set when the whole file is invalid, so it is set aside before the first save.
+    invalid_file: bool,
 }
 impl History {
     pub fn load() -> Result<Self> {
@@ -155,20 +159,54 @@ impl History {
         Self::load_from(path)
     }
     pub fn load_from(path: PathBuf) -> Result<Self> {
-        let entries = match fs::read_to_string(&path) {
-            Ok(data) => serde_json::from_str::<Vec<SavedConnection>>(&data)
-                .context("Invalid connection history JSON")?
-                .into_iter()
-                .map(|entry| {
+        let mut history = Self {
+            path,
+            ..Default::default()
+        };
+        let data = match fs::read_to_string(&history.path) {
+            Ok(data) => data,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(history),
+            Err(e) => return Err(e.into()),
+        };
+        let Ok(values) = serde_json::from_str::<Vec<serde_json::Value>>(&data) else {
+            history.invalid_file = true;
+            return Ok(history);
+        };
+        for value in values {
+            let entry = serde_json::from_value::<SavedConnection>(value.clone())
+                .map_err(anyhow::Error::from)
+                .and_then(|entry| {
                     let mut clean = SavedConnection::from_url(&entry.url)?;
                     clean.needs_password |= entry.needs_password;
                     Ok(clean)
-                })
-                .collect::<Result<Vec<_>>>()?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => vec![],
-            Err(e) => return Err(e.into()),
-        };
-        Ok(Self { entries, path })
+                });
+            match entry {
+                Ok(entry) => history.entries.push(entry),
+                Err(_) => history.unreadable.push(value),
+            }
+        }
+        Ok(history)
+    }
+    /// Explains saved connections that could not be loaded.
+    pub fn warning(&self) -> Option<String> {
+        if self.invalid_file {
+            Some(format!(
+                "{} is not valid JSON. It will be renamed to {} when you next connect.",
+                self.path.display(),
+                self.aside().display()
+            ))
+        } else if !self.unreadable.is_empty() {
+            Some(format!(
+                "Skipped {} saved connection(s) that could not be read in {}.",
+                self.unreadable.len(),
+                self.path.display()
+            ))
+        } else {
+            None
+        }
+    }
+    fn aside(&self) -> PathBuf {
+        self.path.with_extension("json.invalid")
     }
     pub fn remember(&mut self, entry: SavedConnection) -> Result<()> {
         self.entries.retain(|e| e.url != entry.url);
@@ -176,6 +214,16 @@ impl History {
         self.entries.truncate(20);
         let parent = self.path.parent().context("Invalid history path")?;
         fs::create_dir_all(parent)?;
+        if self.invalid_file {
+            fs::rename(&self.path, self.aside())?;
+            self.invalid_file = false;
+        }
+        let mut saved = self
+            .entries
+            .iter()
+            .map(serde_json::to_value)
+            .collect::<Result<Vec<_>, _>>()?;
+        saved.extend(self.unreadable.iter().cloned());
         let temp = self.path.with_extension("json.tmp");
         let mut options = fs::OpenOptions::new();
         options.write(true).create(true).truncate(true);
@@ -186,7 +234,7 @@ impl History {
         }
         use std::io::Write;
         let mut file = options.open(&temp)?;
-        file.write_all(serde_json::to_string_pretty(&self.entries)?.as_bytes())?;
+        file.write_all(serde_json::to_string_pretty(&saved)?.as_bytes())?;
         file.sync_all()?;
         fs::rename(temp, &self.path)?;
         Ok(())
@@ -242,6 +290,37 @@ mod tests {
             );
         }
         fs::remove_file(path).unwrap();
+    }
+    #[test]
+    fn unreadable_history_is_kept_and_does_not_block_startup() {
+        let dir = std::env::temp_dir().join(format!("dbrust-history-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("connections.json");
+        fs::write(
+            &path,
+            r#"[{"url":"mssql://a@h/db","needs_password":true},{"url":"sqlite::memory:","needs_password":false}]"#,
+        )
+        .unwrap();
+        let mut history = History::load_from(path.clone()).unwrap();
+        assert_eq!(history.entries.len(), 1);
+        assert!(history.warning().unwrap().contains("Skipped 1"));
+        let saved = SavedConnection::from_url("mysql://u@localhost/db").unwrap();
+        history.remember(saved.clone()).unwrap();
+        assert!(
+            fs::read_to_string(&path)
+                .unwrap()
+                .contains("mssql://a@h/db")
+        );
+
+        fs::write(&path, "[{broken").unwrap();
+        let mut history = History::load_from(path.clone()).unwrap();
+        assert!(history.warning().unwrap().contains("not valid JSON"));
+        history.remember(saved).unwrap();
+        assert!(history.warning().is_none());
+        assert_eq!(History::load_from(path).unwrap().entries.len(), 1);
+        let aside = dir.join("connections.json.invalid");
+        assert_eq!(fs::read_to_string(aside).unwrap(), "[{broken");
+        fs::remove_dir_all(dir).unwrap();
     }
     #[test]
     fn literal_percent_and_ipv6_are_preserved() {

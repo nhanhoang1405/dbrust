@@ -18,6 +18,63 @@ const ACCENT: Color = Color::Rgb(96, 215, 174);
 const MUTED: Color = Color::Rgb(140, 155, 175);
 const CELL_WIDTH: usize = 25;
 type Db = Arc<Mutex<Database>>;
+type HelpSection = (&'static str, &'static [(&'static str, &'static str)]);
+const HELP: &[HelpSection] = &[
+    (
+        "Everywhere",
+        &[
+            ("Tab / Shift+Tab", "Next / previous panel"),
+            ("F5 / Ctrl+Enter", "Run the editor"),
+            ("F2", "Connections"),
+            ("F3", "Refresh tables or scan keys"),
+            ("Ctrl+C / Ctrl+V", "Copy / paste"),
+            ("Shift+arrows", "Scroll by 1"),
+            ("Ctrl/Alt+arrows", "Scroll by 10"),
+            ("Ctrl+Q", "Quit"),
+        ],
+    ),
+    (
+        "Tables",
+        &[
+            ("Enter", "View the table"),
+            ("E", "Add its query to the editor"),
+            ("F6, Alt+1–5", "Rows, columns, indexes, FKs, DDL"),
+        ],
+    ),
+    (
+        "Editor",
+        &[
+            ("Ctrl+A / Z / Y", "Select all / undo / redo"),
+            ("Enter", "New line"),
+        ],
+    ),
+    (
+        "Results",
+        &[
+            ("Arrows, Home, End", "Select a cell"),
+            ("Enter", "Open the full value or error"),
+            ("PageUp / PageDown", "Scroll by a page"),
+        ],
+    ),
+    (
+        "Redis",
+        &[
+            ("F4", "Filter keys"),
+            ("Shift+F3", "Start a new scan"),
+            ("F6, Backspace", "Tree view, up one level"),
+            ("F7 / F8", "Sort / reverse order"),
+            ("F9", "Find in loaded values"),
+        ],
+    ),
+    (
+        "Good to know",
+        &[
+            ("Writes", "SQL runs exactly as written"),
+            ("Limit", "The grid keeps 10,000 rows"),
+            ("Passwords", "Never saved; asked for again"),
+        ],
+    ),
+];
 
 enum Message {
     Connected(Result<(Database, Vec<TableName>)>, SavedConnection),
@@ -156,7 +213,11 @@ pub struct App {
     x: usize,
     status: String,
     busy: bool,
+    /// Why the last query failed. Shown in place of its results.
+    error: Option<String>,
     help: bool,
+    help_y: u16,
+    help_limit: u16,
     quit: bool,
     tx: mpsc::UnboundedSender<Message>,
     rx: mpsc::UnboundedReceiver<Message>,
@@ -169,6 +230,9 @@ pub struct App {
 impl App {
     pub fn new(history: History) -> Self {
         let form = ConnectionForm::new(!history.entries.is_empty());
+        let status = history
+            .warning()
+            .unwrap_or_else(|| "Welcome. Choose a connection method. F1 for help.".into());
         let (tx, rx) = mpsc::unbounded_channel();
         Self {
             history,
@@ -217,9 +281,12 @@ impl App {
             col: 0,
             y: 0,
             x: 0,
-            status: "Welcome. Choose a connection method. F1 for help.".into(),
+            status,
             busy: false,
+            error: None,
             help: false,
+            help_y: 0,
+            help_limit: 0,
             quit: false,
             tx,
             rx,
@@ -233,8 +300,14 @@ impl App {
     pub fn should_quit(&self) -> bool {
         self.quit
     }
-    pub fn poll(&mut self) {
+    pub fn busy(&self) -> bool {
+        self.busy
+    }
+    /// Applies finished background work and reports whether anything changed.
+    pub fn poll(&mut self) -> bool {
+        let mut changed = false;
         while let Ok(message) = self.rx.try_recv() {
+            changed = true;
             self.busy = false;
             match message {
                 Message::Connected(result, saved) => match result {
@@ -264,11 +337,7 @@ impl App {
                         self.table_scroll = 0;
                         self.table_x = 0;
                         self.table_state = ListState::default();
-                        self.result = QueryResult::default();
-                        self.row = 0;
-                        self.col = 0;
-                        self.y = 0;
-                        self.x = 0;
+                        self.clear_result();
                         self.label = saved.url.clone();
                         self.connecting = false;
                         self.form = ConnectionForm::new(true); // Discard in-memory password input.
@@ -303,11 +372,12 @@ impl App {
                         self.col = 0;
                         self.x = 0;
                         self.y = 0;
-                        self.focus = 2;
+                        self.error = None;
                     }
                     Err(e) => {
-                        self.status =
-                            format!("Query failed: {e}. Earlier statements may have executed.")
+                        self.clear_result();
+                        self.error = Some(e.to_string());
+                        self.status = "Query failed. Earlier statements may have executed.".into();
                     }
                 },
                 Message::Tables(result) => match result {
@@ -346,6 +416,7 @@ impl App {
                 },
             }
         }
+        changed
     }
     fn connect(&mut self) -> Result<()> {
         if self.busy {
@@ -409,8 +480,7 @@ impl App {
         self.redis_document = None;
         let sql = self.editor.lines().join("\n");
         self.busy = true;
-        self.status =
-            "Executing… You can keep editing. Results will show the submitted query.".into();
+        self.status = "Executing… You can keep editing.".into();
         let tx = self.tx.clone();
         tokio::spawn(async move {
             let result = db.lock().await.execute(&sql).await;
@@ -474,12 +544,6 @@ impl App {
             self.status = "Select a table or key first.".into();
             return;
         };
-        if !self.redis && self.view == TableView::Records {
-            self.editor = input(&table.preview_sql(self.label.starts_with("mysql:")), false);
-            self.run_query();
-            self.active_object = table.label();
-            return;
-        }
         let Some(db) = self.db.clone() else {
             return;
         };
@@ -494,17 +558,45 @@ impl App {
                 self.view.label()
             }
         );
-        self.result = QueryResult::default();
-        self.row = 0;
-        self.col = 0;
-        self.x = 0;
-        self.y = 0;
+        self.clear_result();
         let tx = self.tx.clone();
         let view = self.view;
         tokio::spawn(async move {
             let result = db.lock().await.inspect(&table, view).await;
             let _ = tx.send(Message::Queried(result));
         });
+    }
+    fn clear_result(&mut self) {
+        self.result = QueryResult::default();
+        self.unfiltered_result = None;
+        self.value_query.clear();
+        self.redis_document = None;
+        self.redis_key_info.clear();
+        self.error = None;
+        self.row = 0;
+        self.col = 0;
+        self.x = 0;
+        self.y = 0;
+    }
+    /// Adds the selected table's preview query after the existing SQL. Ctrl+Z removes it.
+    fn edit_preview_query(&mut self) {
+        let Some(table) = self.tables.get(self.selected_table) else {
+            self.status = "Select a table first.".into();
+            return;
+        };
+        let query = table.preview_sql(self.label.starts_with("mysql:"));
+        self.editor.cancel_selection();
+        self.editor.move_cursor(CursorMove::Bottom);
+        self.editor.move_cursor(CursorMove::End);
+        let empty = self
+            .editor
+            .lines()
+            .iter()
+            .all(|line| line.trim().is_empty());
+        self.editor
+            .insert_str(if empty { query } else { format!("\n\n{query}") });
+        self.focus = 1;
+        self.status = "Preview query added to the editor. Ctrl+Z removes it.".into();
     }
     fn show_view(&mut self, view: TableView) {
         if self.busy || self.redis {
@@ -589,6 +681,9 @@ impl App {
         self.focus == 1
     }
     fn selected_result_text(&self) -> Option<String> {
+        if self.error.is_some() {
+            return self.error.clone();
+        }
         if self.redis
             && let Some(document) = &self.redis_document
         {
@@ -686,11 +781,19 @@ impl App {
         }
         if key.code == KeyCode::F(1) {
             self.help = !self.help;
+            self.help_y = 0;
             return;
         }
         if self.help {
-            if matches!(key.code, KeyCode::Esc | KeyCode::Enter) {
-                self.help = false;
+            match key.code {
+                KeyCode::Esc | KeyCode::Enter => self.help = false,
+                KeyCode::Up => self.help_y = self.help_y.saturating_sub(1),
+                KeyCode::Down => self.help_y = (self.help_y + 1).min(self.help_limit),
+                KeyCode::PageUp => self.help_y = self.help_y.saturating_sub(10),
+                KeyCode::PageDown => self.help_y = (self.help_y + 10).min(self.help_limit),
+                KeyCode::Home => self.help_y = 0,
+                KeyCode::End => self.help_y = self.help_limit,
+                _ => {}
             }
             return;
         }
@@ -814,7 +917,13 @@ impl App {
                         self.selected_table =
                             (self.selected_table + 1).min(self.browser_len().saturating_sub(1))
                     }
-                    KeyCode::Enter => self.preview(),
+                    KeyCode::Enter => {
+                        self.preview();
+                        if self.busy {
+                            self.focus = 2;
+                        }
+                    }
+                    KeyCode::Char('e' | 'E') if !self.redis => self.edit_preview_query(),
                     KeyCode::Left | KeyCode::Right if !self.redis => {
                         let i = TableView::ALL
                             .iter()
@@ -1027,8 +1136,11 @@ impl App {
     }
     pub fn mouse(&mut self, mouse: MouseEvent) {
         if self.help {
-            if matches!(mouse.kind, MouseEventKind::Down(_)) {
-                self.help = false;
+            match mouse.kind {
+                MouseEventKind::Down(_) => self.help = false,
+                MouseEventKind::ScrollUp => self.help_y = self.help_y.saturating_sub(3),
+                MouseEventKind::ScrollDown => self.help_y = (self.help_y + 3).min(self.help_limit),
+                _ => {}
             }
             return;
         }
@@ -1279,10 +1391,39 @@ impl App {
             frame.render_widget(&self.value_find, popup);
         }
         if self.help {
-            let popup = centered(area, 80, 25);
-            frame.render_widget(Clear, popup);
-            frame.render_widget(Paragraph::new("Navigate with Tab / Shift+Tab; the mint border shows focus.\n\nConnections: F2 changes method. Use URL, manual fields, or history.\nDrivers: postgres, mysql, sqlite, redis, rediss, valkey, keydb.\nPasswords are masked, never saved; history asks for them again.\n\nTables/keys: ↑↓ selects; Enter previews. F6 cycles schema views.\n1–5 outside editor or Alt+1–5 switches table views. Redis: F4 filters; F6 tree; F7 sort; F8 order; F9 find values.\nEditor: arrow keys edit; Enter adds a line; paste and undo supported.\nExecute: F5, Ctrl+Enter, or click Run. Tab stays in the three panels.\nResults: arrows select cells; Enter opens full value / DDL. Tab edits SQL.\nShift+arrows scroll 1 unit; Ctrl/Alt+arrows scroll 10 units.\nPageUp/PageDown scroll results by a page. Home/End jump.\nMouse: click a table to preview; click panels, fields, cells, or buttons.\nWheel scrolls vertically; Shift+wheel or horizontal wheel scrolls sideways.\nClick or drag result scrollbars to jump.\n\nF3 refreshes tables. F2 switches connections; Esc returns.\nCtrl+C copies selected cells/keys/text; Ctrl+V pastes into active fields.\nCtrl+Q quits. Queries execute as written, including writes.\nDisplay keeps 10,000 rows from the last nonempty result set.\nUse SQL LIMIT for large queries; all submitted statements still execute.\n\nF1 / Esc / Enter / click closes help.").wrap(Wrap{trim:false}).block(panel(" Help ",true)),popup);
+            self.draw_help(frame, area);
         }
+    }
+
+    fn draw_help(&mut self, frame: &mut Frame, area: Rect) {
+        let mut lines = vec![];
+        for (title, entries) in HELP {
+            if !lines.is_empty() {
+                lines.push(Line::default());
+            }
+            lines.push(Line::from(*title).style(Style::default().fg(ACCENT).bold()));
+            for (keys, action) in *entries {
+                lines.push(Line::from(vec![
+                    Span::raw(format!("{keys:<20} ")),
+                    Span::styled(*action, Style::default().fg(MUTED)),
+                ]));
+            }
+        }
+        let popup = centered(area, 80, lines.len() as u16 + 2);
+        self.help_limit = (lines.len() as u16).saturating_sub(popup.height - 2);
+        self.help_y = self.help_y.min(self.help_limit);
+        let title = if self.help_limit > 0 {
+            " Help · ↑↓ / wheel scroll · Esc close "
+        } else {
+            " Help · Esc close "
+        };
+        frame.render_widget(Clear, popup);
+        frame.render_widget(
+            Paragraph::new(lines)
+                .scroll((self.help_y, 0))
+                .block(panel(title, true)),
+            popup,
+        );
     }
 
     fn draw_footer(&mut self, frame: &mut Frame, area: Rect) {
@@ -1869,7 +2010,7 @@ Blank TTL bounds mean no limit. No expiry = persistent keys.",
                 " Type    TTL     Key ".into()
             }
         } else {
-            " Tables · Enter preview ".into()
+            " Tables · Enter view · E edit ".into()
         };
         frame.render_stateful_widget(
             List::new(items)
@@ -2043,10 +2184,25 @@ F4 edits filters."
                 "Run a query to see results here."
             })];
         }
-        frame.render_widget(
-            Paragraph::new(lines).scroll((0, self.x.min(u16::MAX as usize) as u16)),
-            self.grid,
-        );
+        if let Some(error) = &self.error {
+            frame.render_widget(
+                Paragraph::new(vec![
+                    Line::from("Query failed").style(Style::default().fg(Color::LightRed).bold()),
+                    Line::default(),
+                    Line::from(error.as_str()),
+                    Line::default(),
+                    Line::from("Enter opens the full message. Ctrl+C copies it.")
+                        .style(Style::default().fg(MUTED)),
+                ])
+                .wrap(Wrap { trim: false }),
+                self.grid,
+            );
+        } else {
+            frame.render_widget(
+                Paragraph::new(lines).scroll((0, self.x.min(u16::MAX as usize) as u16)),
+                self.grid,
+            );
+        }
         let mut vertical = ScrollbarState::new(self.max_y() + 1)
             .position(self.y)
             .viewport_content_length(1);
@@ -2377,7 +2533,8 @@ mod tests {
         a.focus = 0;
         a.key(KeyEvent::new(KeyCode::Enter, M::NONE));
         wait_for_work(&mut a).await;
-        assert!(a.editor.lines()[0].contains("LIMIT 1000"));
+        assert!(a.editor.lines()[0].contains("CREATE TABLE demo"));
+        assert_eq!(a.focus, 2);
         assert_eq!(a.result.rows[0][0], "123");
         let mut b = App::new(History::load_from(path.clone()).unwrap());
         assert!(b.form.mode == Mode::History);
@@ -2385,6 +2542,103 @@ mod tests {
         wait_for_work(&mut b).await;
         assert!(!b.connecting, "{}", b.status);
         std::fs::remove_file(path).unwrap();
+    }
+    async fn sqlite_app(setup: &str) -> App {
+        let mut db = Database::connect("sqlite::memory:").await.unwrap();
+        db.execute(setup).await.unwrap();
+        let mut a = app();
+        a.connecting = false;
+        a.tables = db.tables().await.unwrap();
+        a.db = Some(Arc::new(Mutex::new(db)));
+        a
+    }
+    fn screen(a: &mut App, width: u16, height: u16) -> String {
+        let mut terminal =
+            Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
+        terminal.draw(|f| a.draw(f)).unwrap();
+        let buffer = terminal.backend().buffer();
+        (0..height)
+            .map(|y| {
+                (0..width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+    #[tokio::test]
+    async fn previews_leave_the_editor_alone() {
+        let mut a = sqlite_app("CREATE TABLE t(id INTEGER); INSERT INTO t VALUES (7)").await;
+        a.editor = input("SELECT unsaved", false);
+        a.focus = 0;
+        a.key(KeyEvent::new(KeyCode::Enter, M::NONE));
+        assert_eq!(a.focus, 2);
+        wait_for_work(&mut a).await;
+        assert_eq!(a.result.rows[0][0], "7");
+        assert_eq!(a.editor.lines(), ["SELECT unsaved"]);
+        a.focus = 0;
+        a.key(KeyEvent::new(KeyCode::Char('e'), M::NONE));
+        assert_eq!(a.focus, 1);
+        assert_eq!(
+            a.editor.lines(),
+            ["SELECT unsaved", "", "SELECT * FROM \"t\" LIMIT 1000;"]
+        );
+        a.key(KeyEvent::new(KeyCode::Char('z'), M::CONTROL));
+        assert_eq!(a.editor.lines(), ["SELECT unsaved"]);
+    }
+    #[tokio::test]
+    async fn finishing_a_query_keeps_focus_in_the_editor() {
+        let mut a = sqlite_app("CREATE TABLE t(id INTEGER)").await;
+        a.focus = 1;
+        a.editor = input("SELECT 1", false);
+        a.key(KeyEvent::new(KeyCode::F(5), M::NONE));
+        wait_for_work(&mut a).await;
+        a.editor.move_cursor(CursorMove::End);
+        a.key(KeyEvent::new(KeyCode::Char('2'), M::NONE));
+        assert_eq!(a.focus, 1);
+        assert_eq!(a.view, TableView::Records);
+        assert_eq!(a.editor.lines(), ["SELECT 12"]);
+    }
+    #[tokio::test]
+    async fn a_failed_query_replaces_old_results_with_its_error() {
+        let mut a = sqlite_app("CREATE TABLE t(id INTEGER)").await;
+        a.editor = input("SELECT 'old' AS stale", false);
+        a.run_query();
+        wait_for_work(&mut a).await;
+        a.editor = input("SELECT * FROM nope", false);
+        a.run_query();
+        wait_for_work(&mut a).await;
+        assert!(a.result.rows.is_empty() && a.result.columns.is_empty());
+        let text = screen(&mut a, 100, 40);
+        assert!(text.contains("no such table: nope") && !text.contains("stale"));
+        a.focus = 2;
+        a.key(KeyEvent::new(KeyCode::Char('c'), M::CONTROL));
+        assert!(a.clipboard.paste().unwrap().contains("no such table"));
+        a.editor = input("SELECT 5", false);
+        a.run_query();
+        wait_for_work(&mut a).await;
+        assert!(a.error.is_none());
+        assert_eq!(a.result.rows[0][0], "5");
+    }
+    #[test]
+    fn every_help_line_can_be_reached() {
+        for (width, height) in [(55, 26), (80, 30), (120, 50)] {
+            let mut a = app();
+            a.key(KeyEvent::new(KeyCode::F(1), M::NONE));
+            let first = screen(&mut a, width, height);
+            assert!(first.contains("Everywhere"));
+            a.key(KeyEvent::new(KeyCode::End, M::NONE));
+            let last = screen(&mut a, width, height);
+            for (_, entries) in HELP {
+                for (_, action) in *entries {
+                    assert!(
+                        action.width() + 21 <= 53,
+                        "{action} is cut off at 55 columns"
+                    );
+                }
+            }
+            assert!(last.contains("Never saved; asked for again"));
+        }
     }
     async fn wait_for_work(a: &mut App) {
         tokio::time::timeout(Duration::from_secs(5), async {
@@ -2432,6 +2686,7 @@ mod tests {
         wait_for_work(&mut a).await;
         assert_eq!(a.view, TableView::Definition);
         assert!(a.result.rows[0][2].as_str().contains("CREATE TABLE"));
+        a.focus = 2;
         a.col = 2;
         a.key(KeyEvent::new(KeyCode::Enter, M::NONE));
         assert!(a.detail.as_ref().unwrap().contains("CREATE TABLE"));
@@ -2669,6 +2924,7 @@ mod tests {
         wait_for_work(&mut a).await;
         // A Redis document must never override the selected SQL result cell.
         a.redis_document = Some("stale Redis text".into());
+        a.focus = 2;
         a.key(KeyEvent::new(KeyCode::Char('c'), M::CONTROL));
         assert_eq!(a.clipboard.paste().unwrap(), "SELECT 42 AS answer;");
         a.focus = 1;
